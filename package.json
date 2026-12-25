@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Extract Google Hotels search results, nightly & total prices, and OTA rate-parity links by city, hotel name, or entity ID.",
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.0.0"
   },
   "scripts": {
     "start": "node src/main.js",
@@ -14,6 +14,6 @@
   "dependencies": {
     "apify": "^3.2.6",
     "crawlee": "^3.11.5",
-    "playwright": "^1.49.0"
+    "playwright": "1.66.1"
   }
 }
