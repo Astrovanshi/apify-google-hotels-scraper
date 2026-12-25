@@ -1,0 +1,379 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+    buildInitialRequests,
+    buildProxyConfigurationOptions,
+    buildResidentialRetryRequest,
+    computeChargeDecision,
+    createRunInfoTracker,
+    prepareDatasetItems,
+    shouldFallbackToResidential,
+} from '../src/crawlerHelpers.js';
+import { validateInput } from '../src/proxyConfig.js';
+import { runActor } from '../src/main.js';
+
+test('buildInitialRequests and buildProxyConfigurationOptions apply US datacenter-first vs non-US residential', () => {
+    const usInput = validateInput({
+        queries: ['New York hotels'],
+        entities: ['ChIJN1t_tDeuEmsRUsoyG83frY4', 'The Plaza Hotel'],
+        checkInDate: '2026-10-01',
+        checkOutDate: '2026-10-04',
+        adults: 2,
+        currency: 'USD',
+        proxyCountry: 'US',
+        enableResidentialFallback: true,
+    });
+
+    const usPlan = buildInitialRequests(usInput);
+    assert.equal(usPlan.initialTier.useResidential, false);
+    assert.deepEqual(buildProxyConfigurationOptions(usPlan.initialTier), { countryCode: 'US' });
+    assert.equal(usPlan.requests.length, 3);
+    assert.equal(usPlan.requests[0].userData.mode, 'search');
+    assert.equal(usPlan.requests[1].userData.isEntityId, true);
+    assert.equal(usPlan.requests[2].userData.isEntityId, false);
+
+    const gbInput = validateInput({
+        queries: ['London hotels'],
+        checkInDate: '2026-10-01',
+        checkOutDate: '2026-10-04',
+        proxyCountry: 'GB',
+        enableResidentialFallback: true,
+    });
+    const gbPlan = buildInitialRequests(gbInput);
+    assert.equal(gbPlan.initialTier.useResidential, true);
+    assert.deepEqual(buildProxyConfigurationOptions(gbPlan.initialTier), {
+        groups: ['RESIDENTIAL'],
+        countryCode: 'GB',
+    });
+});
+
+test('prepareDatasetItems and computeChargeDecision attach proxyFallback and guarantee zero charge on invalid runs', () => {
+    const validSearch = {
+        valid: true,
+        reason: null,
+        mode: 'search',
+        sourceUsed: 'hybrid',
+        dateVerified: true,
+        items: [
+            { name: 'Hotel Alpha', entityId: 'ChIJAlpha123456789', price: 210, currency: 'USD', otaRates: [], dateVerified: true },
+            { name: 'Hotel Beta', entityId: 'ChIJBeta1234567890', price: 320, currency: 'USD', otaRates: [], dateVerified: true },
+        ],
+    };
+
+    const userDataDc = {
+        mode: 'search',
+        target: 'New York hotels',
+        checkInDate: '2026-10-01',
+        checkOutDate: '2026-10-04',
+        adults: 2,
+        currency: 'USD',
+        proxyTier: { useResidential: false, countryCode: 'US', reason: 'datacenter_default_us' },
+    };
+
+    const dcItems = prepareDatasetItems({
+        merged: validSearch,
+        userData: userDataDc,
+        scrapedAt: '2026-10-01T00:00:00.000Z',
+    });
+    assert.equal(dcItems.length, 2);
+    assert.equal(dcItems[0].proxyFallback, false);
+    assert.deepEqual(computeChargeDecision({ blocked: false, merged: validSearch, itemsToPush: dcItems }), {
+        shouldCharge: true,
+        eventName: 'hotel-result',
+        count: 2,
+        reason: null,
+    });
+
+    const userDataRes = {
+        ...userDataDc,
+        proxyTier: { useResidential: true, countryCode: 'US', reason: 'residential_fallback_after_block' },
+    };
+    const resItems = prepareDatasetItems({
+        merged: validSearch,
+        userData: userDataRes,
+        scrapedAt: '2026-10-01T00:00:00.000Z',
+    });
+    assert.equal(resItems[0].proxyFallback, true);
+
+    // Blocked, empty, and unverified runs must push 0 items and trigger 0 charges
+    for (const invalidMerged of [
+        null,
+        { valid: false, reason: 'empty_extraction', mode: 'search', items: [] },
+        { valid: false, reason: 'unverified_dates', mode: 'entity', otaRates: [] },
+    ]) {
+        const suppressed = prepareDatasetItems({ merged: invalidMerged, userData: userDataDc });
+        assert.deepEqual(suppressed, []);
+        const charge = computeChargeDecision({ blocked: false, merged: invalidMerged, itemsToPush: suppressed });
+        assert.equal(charge.shouldCharge, false);
+        assert.equal(charge.count, 0);
+    }
+
+    const blockedCharge = computeChargeDecision({ blocked: true, merged: validSearch, itemsToPush: dcItems });
+    assert.equal(blockedCharge.shouldCharge, false);
+    assert.equal(blockedCharge.count, 0);
+    assert.equal(blockedCharge.reason, 'blocked_page');
+});
+
+test('createRunInfoTracker produces accurate RUN_INFO across SUCCEEDED, PARTIAL_SUCCESS, and FAILED states', () => {
+    const input = validateInput({
+        queries: ['NYC'],
+        entities: ['ChIJN1t_tDeuEmsRUsoyG83frY4'],
+        checkInDate: '2026-10-01',
+        checkOutDate: '2026-10-04',
+    });
+
+    const tracker = createRunInfoTracker(input, '2026-10-01T10:00:00.000Z');
+    tracker.recordAttempt({ useResidential: false, reason: 'datacenter_default_us' });
+    tracker.recordBlock({ willRetryResidential: true });
+    tracker.recordAttempt({ useResidential: true, reason: 'residential_fallback_after_block' });
+    tracker.recordSuccess({ itemsCount: 5, chargedCount: 5 });
+    tracker.recordAttempt({ useResidential: false, reason: 'datacenter_default_us' });
+    tracker.recordFailure({
+        mode: 'entity',
+        target: 'ChIJN1t_tDeuEmsRUsoyG83frY4',
+        reason: 'unverified_dates',
+        proxyTier: { useResidential: true, reason: 'residential_fallback_after_block' },
+        retriedWithResidential: true,
+        unverifiedDates: true,
+    });
+
+    const runInfo = tracker.finalize('2026-10-01T10:00:05.500Z');
+    assert.equal(runInfo.status, 'PARTIAL_SUCCESS');
+    assert.equal(runInfo.durationMs, 5500);
+    assert.deepEqual(runInfo.stats, {
+        totalTargets: 2,
+        succeededTargets: 1,
+        failedTargets: 1,
+        datasetItemsPushed: 5,
+        chargedEvents: 5,
+        datacenterAttempts: 2,
+        residentialAttempts: 1,
+        blockedCount: 1,
+        residentialFallbackCount: 1,
+        unverifiedDateRejections: 1,
+    });
+    assert.deepEqual(runInfo.proxyTiersUsed, ['datacenter_default_us', 'residential_fallback_after_block']);
+    assert.equal(runInfo.failures.length, 1);
+
+    const retryReq = buildResidentialRetryRequest(
+        { url: 'https://www.google.com/travel/hotels?q=NYC', uniqueKey: 'search:NYC:dc', userData: { mode: 'search', target: 'NYC' } },
+        { useResidential: true, countryCode: 'US', reason: 'residential_fallback_after_block' },
+    );
+    assert.equal(retryReq.userData.isBlockedRetry, true);
+    assert.deepEqual(shouldFallbackToResidential({ userData: retryReq.userData }), { retry: false, nextTier: null });
+});
+
+test('runActor wires datacenter->residential fallback, zero-charge on block/unverified, and RUN_INFO KVS output', async () => {
+    const createMockHarness = (rawInput, scenario) => {
+        const pushedItems = [];
+        const charges = [];
+        const kvs = new Map();
+        const proxyConfigsCreated = [];
+        let exited = false;
+        let failed = false;
+
+        const mockActor = {
+            init: async () => {},
+            getInput: async () => rawInput,
+            createProxyConfiguration: async (opts) => {
+                proxyConfigsCreated.push(opts);
+                return { opts };
+            },
+            openDataset: async () => ({
+                pushData: async (items) => {
+                    pushedItems.push(...items);
+                },
+            }),
+            charge: async (payload) => {
+                charges.push(payload);
+                return { eventChargeLimitReached: false };
+            },
+            setValue: async (key, val) => {
+                kvs.set(key, val);
+            },
+            exit: async () => {
+                exited = true;
+            },
+            fail: async () => {
+                failed = true;
+            },
+        };
+
+        class MockPlaywrightCrawler {
+            constructor(opts) {
+                this.opts = opts;
+            }
+
+            async run(reqs) {
+                for (const req of reqs) {
+                    const tier = this.opts.proxyConfiguration.opts;
+                    const isResidential = Array.isArray(tier.groups) && tier.groups.includes('RESIDENTIAL');
+                    const listeners = new Map();
+
+                    const page = {
+                        on: (evt, fn) => listeners.set(evt, fn),
+                        off: (evt) => listeners.delete(evt),
+                        url: () => scenario.getPageState(req, isResidential).url,
+                        content: async () => scenario.getPageState(req, isResidential).html,
+                        evaluate: async (fn, arg) => {
+                            const state = scenario.getPageState(req, isResidential);
+                            if (arg === undefined) {
+                                return state.bodyText;
+                            }
+                            return state.domSnapshot;
+                        },
+                    };
+
+                    for (const hook of this.opts.preNavigationHooks ?? []) {
+                        await hook({ page, request: req });
+                    }
+
+                    const onRes = listeners.get('response');
+                    const state = scenario.getPageState(req, isResidential);
+                    if (onRes && Array.isArray(state.rpcResponses)) {
+                        for (const body of state.rpcResponses) {
+                            await onRes({
+                                url: () => 'https://www.google.com/_/TravelFrontendUi/data/batchexecute',
+                                text: async () => body,
+                            });
+                        }
+                    }
+
+                    await this.opts.requestHandler({
+                        page,
+                        request: req,
+                        response: { status: () => state.status ?? 200 },
+                        log: { info: () => {} },
+                    });
+                }
+            }
+        }
+
+        return {
+            mockActor,
+            MockPlaywrightCrawler,
+            getState: () => ({ pushedItems, charges, kvs, proxyConfigsCreated, exited, failed }),
+        };
+    };
+
+    // Scenario 1: US search gets CAPTCHA on datacenter Pass 1 -> retries RESIDENTIAL Pass 2 -> succeeds & charges 1
+    const h1 = createMockHarness(
+        {
+            queries: ['Seattle hotels'],
+            checkInDate: '2026-11-10',
+            checkOutDate: '2026-11-12',
+            adults: 2,
+            currency: 'USD',
+            proxyCountry: 'US',
+            enableResidentialFallback: true,
+        },
+        {
+            getPageState: (req, isResidential) => {
+                if (!isResidential) {
+                    return {
+                        status: 200,
+                        url: 'https://www.google.com/sorry/index',
+                        html: '<html>Our systems have detected unusual traffic</html>',
+                        bodyText: 'Our systems have detected unusual traffic',
+                    };
+                }
+                return {
+                    status: 200,
+                    url: req.url,
+                    html: '<html><body>Seattle Hotel $250</body></html>',
+                    bodyText: 'Seattle Hotel $250',
+                    rpcResponses: [],
+                    domSnapshot: {
+                        pageContext: {
+                            displayedCheckIn: '2026-11-10',
+                            displayedCheckOut: '2026-11-12',
+                            displayedAdults: 2,
+                        },
+                        items: [
+                            { name: 'Edgewater Hotel', entityId: 'ChIJEdgewater12345', priceText: '$250' },
+                        ],
+                    },
+                };
+            },
+        },
+    );
+
+    await runActor({ Actor: h1.mockActor, PlaywrightCrawler: h1.MockPlaywrightCrawler });
+    const s1 = h1.getState();
+
+    assert.equal(s1.exited, true);
+    assert.deepEqual(s1.proxyConfigsCreated, [
+        { countryCode: 'US' },
+        { groups: ['RESIDENTIAL'], countryCode: 'US' },
+    ]);
+    assert.equal(s1.pushedItems.length, 1);
+    assert.equal(s1.pushedItems[0].name, 'Edgewater Hotel');
+    assert.equal(s1.pushedItems[0].proxyFallback, true);
+    assert.deepEqual(s1.charges, [{ eventName: 'hotel-result', count: 1 }]);
+
+    const runInfo1 = s1.kvs.get('RUN_INFO');
+    assert.equal(runInfo1.status, 'SUCCEEDED');
+    assert.equal(runInfo1.stats.blockedCount, 1);
+    assert.equal(runInfo1.stats.residentialFallbackCount, 1);
+    assert.equal(runInfo1.stats.chargedEvents, 1);
+
+    // Scenario 2: Blocked/unverified-date entity with enableResidentialFallback=false -> 0 items, 0 charges, status FAILED
+    const h2 = createMockHarness(
+        {
+            entities: ['ChIJN1t_tDeuEmsRUsoyG83frY4'],
+            checkInDate: '2026-11-10',
+            checkOutDate: '2026-11-12',
+            adults: 3,
+            proxyCountry: 'US',
+            enableResidentialFallback: false,
+        },
+        {
+            getPageState: (req) => ({
+                status: 200,
+                url: req.url,
+                html: '<html><body>The Plaza Hotel $450</body></html>',
+                bodyText: 'The Plaza Hotel $450',
+                domSnapshot: {
+                    hotelName: 'The Plaza Hotel',
+                    entityId: 'ChIJN1t_tDeuEmsRUsoyG83frY4',
+                    pageContext: {
+                        displayedCheckIn: '2026-11-10',
+                        displayedCheckOut: '2026-11-12',
+                        displayedAdults: 2, // mismatch vs requested 3!
+                    },
+                    otaRates: [
+                        { provider: 'Booking.com', price: '$450', otaUrl: 'https://www.booking.com/plaza' },
+                    ],
+                },
+            }),
+        },
+    );
+
+    await runActor({ Actor: h2.mockActor, PlaywrightCrawler: h2.MockPlaywrightCrawler });
+    const s2 = h2.getState();
+
+    assert.equal(s2.pushedItems.length, 0);
+    assert.equal(s2.charges.length, 0);
+    assert.equal(s2.proxyConfigsCreated.length, 1); // never escalated to RESIDENTIAL
+    const runInfo2 = s2.kvs.get('RUN_INFO');
+    assert.equal(runInfo2.status, 'FAILED');
+    assert.equal(runInfo2.stats.unverifiedDateRejections, 1);
+    assert.equal(runInfo2.stats.chargedEvents, 0);
+
+    // Scenario 3: Invalid input calls Actor.fail (not Actor.exit), writes RUN_INFO with fatalError, 0 charges
+    const h3 = createMockHarness(
+        {
+            queries: ['Seattle hotels'],
+            checkInDate: '2026-11-12',
+            checkOutDate: '2026-11-10',
+        },
+        { getPageState: () => ({}) },
+    );
+    await assert.rejects(() => runActor({ Actor: h3.mockActor, PlaywrightCrawler: h3.MockPlaywrightCrawler }));
+    const s3 = h3.getState();
+    assert.equal(s3.failed, true);
+    assert.equal(s3.exited, false);
+    assert.equal(s3.charges.length, 0);
+    assert.equal(s3.kvs.get('RUN_INFO').status, 'FAILED');
+    assert.match(s3.kvs.get('RUN_INFO').fatalError, /checkOutDate/);
+});

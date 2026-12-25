@@ -1,0 +1,434 @@
+import {
+    buildEntityUrl,
+    buildSearchUrl,
+    isGoogleEntityId,
+    resolveProxyTier,
+} from './proxyConfig.js';
+
+/**
+ * Builds deterministic initial Crawlee request descriptors from validated Actor input.
+ *
+ * @param {{
+ *   queries: string[],
+ *   entities: string[],
+ *   checkInDate: string,
+ *   checkOutDate: string,
+ *   adults: number,
+ *   currency: string,
+ *   maxHotelsPerQuery: number,
+ *   proxyCountry: string,
+ *   enableResidentialFallback: boolean,
+ *   hl: string,
+ * }} validatedInput
+ * @returns {{
+ *   initialTier: { useResidential: boolean, countryCode: string, reason: string },
+ *   requests: Array<{ url: string, uniqueKey: string, userData: Record<string, any> }>,
+ * }}
+ */
+export function buildInitialRequests(validatedInput) {
+    const initialTier = resolveProxyTier({
+        proxyCountry: validatedInput.proxyCountry,
+        enableResidentialFallback: validatedInput.enableResidentialFallback,
+        isBlockedRetry: false,
+    });
+
+    const tierTag = initialTier.useResidential ? 'res' : 'dc';
+    const requests = [];
+
+    for (const query of validatedInput.queries) {
+        const url = buildSearchUrl({
+            query,
+            checkInDate: validatedInput.checkInDate,
+            checkOutDate: validatedInput.checkOutDate,
+            adults: validatedInput.adults,
+            currency: validatedInput.currency,
+            hl: validatedInput.hl,
+        });
+        requests.push({
+            url,
+            uniqueKey: `search:${query}:${tierTag}`,
+            userData: {
+                mode: 'search',
+                target: query,
+                url,
+                checkInDate: validatedInput.checkInDate,
+                checkOutDate: validatedInput.checkOutDate,
+                adults: validatedInput.adults,
+                currency: validatedInput.currency,
+                maxHotelsPerQuery: validatedInput.maxHotelsPerQuery,
+                proxyCountry: validatedInput.proxyCountry,
+                enableResidentialFallback: validatedInput.enableResidentialFallback,
+                isBlockedRetry: false,
+                proxyTier: initialTier,
+            },
+        });
+    }
+
+    for (const entity of validatedInput.entities) {
+        const url = buildEntityUrl({
+            entity,
+            checkInDate: validatedInput.checkInDate,
+            checkOutDate: validatedInput.checkOutDate,
+            adults: validatedInput.adults,
+            currency: validatedInput.currency,
+            hl: validatedInput.hl,
+        });
+        requests.push({
+            url,
+            uniqueKey: `entity:${entity}:${tierTag}`,
+            userData: {
+                mode: 'entity',
+                target: entity,
+                isEntityId: isGoogleEntityId(entity),
+                url,
+                checkInDate: validatedInput.checkInDate,
+                checkOutDate: validatedInput.checkOutDate,
+                adults: validatedInput.adults,
+                currency: validatedInput.currency,
+                maxHotelsPerQuery: validatedInput.maxHotelsPerQuery,
+                proxyCountry: validatedInput.proxyCountry,
+                enableResidentialFallback: validatedInput.enableResidentialFallback,
+                isBlockedRetry: false,
+                proxyTier: initialTier,
+            },
+        });
+    }
+
+    return { initialTier, requests };
+}
+
+/**
+ * Translates a `resolveProxyTier()` decision into `Actor.createProxyConfiguration()` options.
+ *
+ * @param {{ useResidential: boolean, countryCode: string }} tier
+ * @returns {{ groups?: string[], countryCode: string }}
+ */
+export function buildProxyConfigurationOptions(tier) {
+    if (!tier || typeof tier !== 'object') {
+        throw new Error('buildProxyConfigurationOptions requires a resolved proxy tier.');
+    }
+    if (tier.useResidential) {
+        return {
+            groups: ['RESIDENTIAL'],
+            countryCode: tier.countryCode,
+        };
+    }
+    return {
+        countryCode: tier.countryCode,
+    };
+}
+
+/**
+ * Determines whether a blocked, unverified, or failed Pass 1 request should retry via RESIDENTIAL proxy.
+ *
+ * @param {{ userData?: Record<string, any> }} [params]
+ * @returns {{ retry: boolean, nextTier: { useResidential: boolean, countryCode: string, reason: string } | null }}
+ */
+export function shouldFallbackToResidential({ userData = {} } = {}) {
+    if (!userData || typeof userData !== 'object') {
+        return { retry: false, nextTier: null };
+    }
+    if (userData.isBlockedRetry === true || userData.proxyTier?.useResidential === true) {
+        return { retry: false, nextTier: null };
+    }
+
+    const nextTier = resolveProxyTier({
+        proxyCountry: userData.proxyCountry,
+        enableResidentialFallback: userData.enableResidentialFallback,
+        isBlockedRetry: true,
+    });
+
+    if (!nextTier.useResidential) {
+        return { retry: false, nextTier: null };
+    }
+    return { retry: true, nextTier };
+}
+
+/**
+ * Builds the Phase 2 RESIDENTIAL retry request from a Pass 1 request.
+ *
+ * @param {{ url: string, uniqueKey?: string, userData: Record<string, any> }} request
+ * @param {{ useResidential: boolean, countryCode: string, reason: string }} nextTier
+ * @returns {{ url: string, uniqueKey: string, userData: Record<string, any> }}
+ */
+export function buildResidentialRetryRequest(request, nextTier) {
+    const baseKey = request.uniqueKey || `${request.userData?.mode || 'req'}:${request.userData?.target || request.url}`;
+    return {
+        url: request.url,
+        uniqueKey: `${baseKey}:res-retry`,
+        userData: {
+            ...request.userData,
+            isBlockedRetry: true,
+            proxyTier: nextTier,
+        },
+    };
+}
+
+/**
+ * Formats valid merged results into Dataset records with `proxyFallback` metadata.
+ * Returns `[]` whenever `merged.valid !== true` so empty/blocked/unverified records are never emitted.
+ *
+ * @param {{
+ *   merged: Record<string, any> | null,
+ *   userData: Record<string, any>,
+ *   scrapedAt?: string,
+ * }} params
+ * @returns {Array<Record<string, any>>}
+ */
+export function prepareDatasetItems({ merged, userData, scrapedAt = new Date().toISOString() }) {
+    if (!merged || merged.valid !== true) {
+        return [];
+    }
+
+    const proxyFallback = Boolean(userData?.proxyTier?.useResidential);
+    const proxyTierReason = userData?.proxyTier?.reason ?? null;
+
+    if (merged.mode === 'search') {
+        if (!Array.isArray(merged.items) || merged.items.length === 0) {
+            return [];
+        }
+        return merged.items.map((item) => ({
+            ...item,
+            mode: 'search',
+            query: userData.target,
+            checkInDate: userData.checkInDate,
+            checkOutDate: userData.checkOutDate,
+            adults: userData.adults,
+            currency: item.currency ?? userData.currency,
+            proxyFallback,
+            proxyTierReason,
+            scrapedAt,
+        }));
+    }
+
+    if (merged.mode === 'entity') {
+        if (!Array.isArray(merged.otaRates) || merged.otaRates.length === 0) {
+            return [];
+        }
+        const entityId = merged.entityId ?? (isGoogleEntityId(userData.target) ? userData.target : null);
+        return [
+            {
+                mode: 'entity',
+                target: userData.target,
+                hotelName: merged.hotelName ?? userData.target,
+                entityId,
+                url: userData.url ?? null,
+                checkInDate: userData.checkInDate,
+                checkOutDate: userData.checkOutDate,
+                adults: userData.adults,
+                currency: merged.otaRates[0]?.currency ?? userData.currency,
+                bestPrice: merged.bestPrice,
+                officialPrice: merged.officialPrice,
+                otaRates: merged.otaRates,
+                sourceUsed: merged.sourceUsed,
+                dateVerified: merged.dateVerified,
+                proxyFallback,
+                proxyTierReason,
+                scrapedAt,
+            },
+        ];
+    }
+
+    return [];
+}
+
+/**
+ * Decides whether `Actor.charge()` should be invoked for the current page outcome.
+ * Never charges when blocked, empty, or date-unverified.
+ *
+ * @param {{
+ *   blocked?: boolean,
+ *   merged?: Record<string, any> | null,
+ *   itemsToPush?: unknown[],
+ * }} [params]
+ * @returns {{ shouldCharge: boolean, eventName: string, count: number, reason: string | null }}
+ */
+export function computeChargeDecision({ blocked = false, merged = null, itemsToPush = [] } = {}) {
+    if (blocked) {
+        return {
+            shouldCharge: false,
+            eventName: 'hotel-result',
+            count: 0,
+            reason: 'blocked_page',
+        };
+    }
+
+    if (!merged || merged.valid !== true) {
+        return {
+            shouldCharge: false,
+            eventName: 'hotel-result',
+            count: 0,
+            reason: merged?.reason ?? 'invalid_extraction',
+        };
+    }
+
+    if (!Array.isArray(itemsToPush) || itemsToPush.length === 0) {
+        return {
+            shouldCharge: false,
+            eventName: 'hotel-result',
+            count: 0,
+            reason: 'empty_dataset_items',
+        };
+    }
+
+    return {
+        shouldCharge: true,
+        eventName: 'hotel-result',
+        count: itemsToPush.length,
+        reason: null,
+    };
+}
+
+/**
+ * Tracks execution telemetry across datacenter and residential passes to build `RUN_INFO`.
+ *
+ * @param {Record<string, any> | null} validatedInput
+ * @param {string} [startedAt]
+ */
+export function createRunInfoTracker(validatedInput, startedAt = new Date().toISOString()) {
+    const startMs = Date.parse(startedAt) || Date.now();
+    const proxyTiersUsed = new Set();
+    const failures = [];
+
+    const stats = {
+        totalTargets: validatedInput
+            ? (validatedInput.queries?.length ?? 0) + (validatedInput.entities?.length ?? 0)
+            : 0,
+        succeededTargets: 0,
+        failedTargets: 0,
+        datasetItemsPushed: 0,
+        chargedEvents: 0,
+        datacenterAttempts: 0,
+        residentialAttempts: 0,
+        blockedCount: 0,
+        residentialFallbackCount: 0,
+        unverifiedDateRejections: 0,
+    };
+
+    let fatalError = null;
+    let eventChargeLimitReached = false;
+
+    return {
+        /**
+         * @param {{ useResidential?: boolean, reason?: string } | null} proxyTier
+         */
+        recordAttempt(proxyTier) {
+            if (!proxyTier) {
+                return;
+            }
+            if (proxyTier.useResidential) {
+                stats.residentialAttempts += 1;
+            } else {
+                stats.datacenterAttempts += 1;
+            }
+            if (proxyTier.reason) {
+                proxyTiersUsed.add(proxyTier.reason);
+            }
+        },
+
+        /**
+         * @param {{ isBlock?: boolean, willRetryResidential?: boolean, unverifiedDates?: boolean }} [opts]
+         */
+        recordBlock({ isBlock = true, willRetryResidential = false, unverifiedDates = false } = {}) {
+            if (isBlock) {
+                stats.blockedCount += 1;
+            }
+            if (unverifiedDates) {
+                stats.unverifiedDateRejections += 1;
+            }
+            if (willRetryResidential) {
+                stats.residentialFallbackCount += 1;
+            }
+        },
+
+        /**
+         * @param {{ itemsCount: number, chargedCount?: number, chargeLimitReached?: boolean }} params
+         */
+        recordSuccess({ itemsCount, chargedCount = 0, chargeLimitReached = false }) {
+            stats.succeededTargets += 1;
+            stats.datasetItemsPushed += itemsCount;
+            stats.chargedEvents += chargedCount;
+            if (chargeLimitReached) {
+                eventChargeLimitReached = true;
+            }
+        },
+
+        /**
+         * @param {{
+         *   mode: string,
+         *   target: string,
+         *   reason: string,
+         *   proxyTier?: { useResidential?: boolean, reason?: string } | null,
+         *   retriedWithResidential?: boolean,
+         *   unverifiedDates?: boolean,
+         * }} params
+         */
+        recordFailure({
+            mode,
+            target,
+            reason,
+            proxyTier = null,
+            retriedWithResidential = false,
+            unverifiedDates = false,
+        }) {
+            stats.failedTargets += 1;
+            if (unverifiedDates) {
+                stats.unverifiedDateRejections += 1;
+            }
+            failures.push({
+                mode,
+                target,
+                reason,
+                attemptTier: proxyTier?.useResidential ? 'RESIDENTIAL' : 'DATACENTER',
+                retriedWithResidential,
+            });
+        },
+
+        /**
+         * @param {unknown} err
+         */
+        recordFatalError(err) {
+            fatalError = err instanceof Error ? err.message : String(err);
+        },
+
+        /**
+         * @param {string} [finishedAt]
+         */
+        finalize(finishedAt = new Date().toISOString()) {
+            const endMs = Date.parse(finishedAt) || Date.now();
+            let status = 'FAILED';
+            if (stats.datasetItemsPushed > 0 && stats.failedTargets === 0 && !fatalError) {
+                status = 'SUCCEEDED';
+            } else if (stats.datasetItemsPushed > 0) {
+                status = 'PARTIAL_SUCCESS';
+            }
+
+            return {
+                actorName: 'google-hotels-scraper',
+                status,
+                startedAt,
+                finishedAt,
+                durationMs: Math.max(0, endMs - startMs),
+                inputSummary: validatedInput
+                    ? {
+                        queriesCount: validatedInput.queries.length,
+                        entitiesCount: validatedInput.entities.length,
+                        checkInDate: validatedInput.checkInDate,
+                        checkOutDate: validatedInput.checkOutDate,
+                        nights: validatedInput.nights,
+                        adults: validatedInput.adults,
+                        currency: validatedInput.currency,
+                        maxHotelsPerQuery: validatedInput.maxHotelsPerQuery,
+                        proxyCountry: validatedInput.proxyCountry,
+                        enableResidentialFallback: validatedInput.enableResidentialFallback,
+                    }
+                    : null,
+                stats,
+                proxyTiersUsed: [...proxyTiersUsed],
+                eventChargeLimitReached,
+                fatalError,
+                failures,
+            };
+        },
+    };
+}

@@ -1,0 +1,19 @@
+{
+  "name": "google-hotels-scraper",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Extract Google Hotels search results, nightly & total prices, and OTA rate-parity links by city, hotel name, or entity ID.",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node src/main.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "apify": "^3.2.6",
+    "crawlee": "^3.11.5",
+    "playwright": "^1.49.0"
+  }
+}

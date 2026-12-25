@@ -1,0 +1,479 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+    decodeEntityIdFromQs,
+    detectPageBlock,
+    extractEntityOtaRates,
+    extractSearchResultsFromDom,
+    mergeExtractionResults,
+    parseBatchexecutePayloads,
+    parsePriceValue,
+    verifyStayContext,
+} from '../src/extractor.js';
+
+test('detectPageBlock catches HTTP 429/403, Sorry/CAPTCHA, consent walls, and empty/unhydrated shells', () => {
+    assert.deepEqual(detectPageBlock({ status: 429, html: '<html>Too Many Requests</html>' }), {
+        blocked: true,
+        reason: 'http_429_rate_limited',
+    });
+
+    assert.deepEqual(detectPageBlock({ status: 403 }), {
+        blocked: true,
+        reason: 'http_403_forbidden',
+    });
+
+    assert.deepEqual(
+        detectPageBlock({ url: 'https://www.google.com/sorry/index?continue=https://www.google.com/travel/hotels' }),
+        { blocked: true, reason: 'google_sorry_url' },
+    );
+
+    assert.deepEqual(
+        detectPageBlock({
+            html: '<html><body><form id="captcha-form" action="/sorry/index"><div class="g-recaptcha"></div>Our systems have detected unusual traffic from your computer network.</form></body></html>',
+        }),
+        { blocked: true, reason: 'google_unusual_traffic_captcha' },
+    );
+
+    assert.deepEqual(
+        detectPageBlock({ url: 'https://consent.google.com/m?continue=https://www.google.com/travel/hotels' }),
+        { blocked: true, reason: 'google_consent_wall_url' },
+    );
+
+    assert.deepEqual(
+        detectPageBlock({
+            html: '<html><title>Before you continue to Google</title><body><form action="https://consent.google.com/save"><button>Accept all</button></form></body></html>',
+        }),
+        { blocked: true, reason: 'google_consent_wall' },
+    );
+
+    assert.deepEqual(detectPageBlock({ html: '', text: '' }), {
+        blocked: true,
+        reason: 'empty_response',
+    });
+
+    assert.deepEqual(
+        detectPageBlock({ html: '<html><body><div id="yDmH0d"></div><script>window.wiz=1;</script></body></html>' }),
+        { blocked: true, reason: 'unhydrated_empty_shell' },
+    );
+
+    assert.deepEqual(
+        detectPageBlock({
+            status: 200,
+            url: 'https://www.google.com/travel/hotels?q=Paris',
+            html: '<html><body><div role="listitem">The Plaza Hotel $450 Booking.com Free Wi-Fi</div></body></html>',
+        }),
+        { blocked: false, reason: null },
+    );
+});
+
+test('parseBatchexecutePayloads handles XSSI prefix, nested wrb.fr frames, and malformed/truncated chunks safely', () => {
+    const innerHotelTuple = JSON.stringify([
+        'hotels',
+        [
+            [
+                'ChIJN1t_tDeuEmsRUsoyG83frY4',
+                'The Plaza Hotel',
+                [450, '$450'],
+                [532, '$532'],
+                4.7,
+                3210,
+                [
+                    ['Booking.com', 'https://www.booking.com/hotel/us/the-plaza.html', [450, '$450'], [532, '$532'], false],
+                    ['Fairmont Official', 'https://www.theplazany.com/', [475, '$475'], null, true],
+                ],
+            ],
+        ],
+    ]);
+
+    const payload1 = [
+        ")]}'",
+        '',
+        '512',
+        JSON.stringify([['wrb.fr', 'A1b2C3', innerHotelTuple, null, null, null, 'generic']]),
+        '20',
+        JSON.stringify([['di', 12]]),
+    ].join('\n');
+
+    const malformedPayload = [
+        ")]}'",
+        '999',
+        '[["wrb.fr","bad","{\\"broken\\":[1,2',
+        'not-json-at-all',
+    ].join('\n');
+
+    const parsed = parseBatchexecutePayloads([payload1, malformedPayload, null, '{truncated']);
+
+    assert.equal(parsed.hotels.length, 1);
+    assert.equal(parsed.hotels[0].name, 'The Plaza Hotel');
+    assert.equal(parsed.hotels[0].entityId, 'ChIJN1t_tDeuEmsRUsoyG83frY4');
+    assert.equal(parsed.hotels[0].price, 450);
+    assert.equal(parsed.hotels[0].price2, 532);
+    assert.equal(parsed.hotels[0].rating, 4.7);
+    assert.equal(parsed.hotels[0].reviewCount, 3210);
+
+    assert.deepEqual(parsed.otaRates, [
+        {
+            provider: 'Booking.com',
+            price: 450,
+            price2: 532,
+            currency: 'USD',
+            isOfficial: false,
+            otaUrl: 'https://www.booking.com/hotel/us/the-plaza.html',
+        },
+        {
+            provider: 'Fairmont Official',
+            price: 475,
+            price2: null,
+            currency: 'USD',
+            isOfficial: true,
+            otaUrl: 'https://www.theplazany.com/',
+        },
+    ]);
+    assert.equal(parsed.stats.parsedFrames, 1);
+    assert.ok(parsed.stats.malformedFrames >= 2);
+
+    // Object-shaped offer using name + external url must classify as otaRate, not hotel
+    const objOfferParsed = parseBatchexecutePayloads([
+        JSON.stringify({ offers: [{ name: 'Agoda', price: '$199', url: 'https://www.agoda.com/h1' }] }),
+    ]);
+    assert.equal(objOfferParsed.hotels.length, 0);
+    assert.equal(objOfferParsed.otaRates.length, 1);
+    assert.equal(objOfferParsed.otaRates[0].provider, 'Agoda');
+    assert.equal(objOfferParsed.otaRates[0].price, 199);
+});
+
+test('extractSearchResultsFromDom deduplicates rows, enforces maxHotelsPerQuery, sets otaRates: [], and guards dates', () => {
+    const records = {
+        pageContext: {
+            displayedCheckIn: 'Thu, Sep 10, 2026',
+            displayedCheckOut: 'Mon, Sep 14, 2026',
+            displayedAdults: '2 adults',
+        },
+        items: [
+            {
+                name: 'Hotel Alpha',
+                href: '/travel/hotels/entity/ChIJAlpha123456789?hl=en',
+                priceText: '$210',
+                totalPriceText: '$250 total',
+                rating: '4.5',
+                reviewCount: '1,200',
+            },
+            {
+                // Duplicate by entityId; should merge missing hotelClass without duplicating row
+                name: 'Hotel Alpha',
+                entityId: 'ChIJAlpha123456789',
+                hotelClass: '4-star hotel',
+            },
+            {
+                name: 'Hotel Beta',
+                entityId: 'ChIJBeta1234567890',
+                priceText: '$305',
+            },
+            {
+                name: 'Hotel Gamma',
+                entityId: 'ChIJGamma123456789',
+                priceText: '$180',
+            },
+        ],
+    };
+
+    const verifiedRows = extractSearchResultsFromDom(records, {
+        maxHotelsPerQuery: 2,
+        checkInDate: '2026-09-10',
+        checkOutDate: '2026-09-14',
+        adults: 2,
+        currency: 'USD',
+    });
+
+    assert.equal(verifiedRows.length, 2);
+    assert.equal(verifiedRows[0].name, 'Hotel Alpha');
+    assert.equal(verifiedRows[0].entityId, 'ChIJAlpha123456789');
+    assert.equal(verifiedRows[0].price, 210);
+    assert.equal(verifiedRows[0].price2, 250);
+    assert.equal(verifiedRows[0].hotelClass, '4-star hotel');
+    assert.deepEqual(verifiedRows[0].otaRates, []);
+    assert.equal(verifiedRows[0].dateVerified, true);
+
+    // Date mismatch must flag dateVerified: false
+    const mismatchedRows = extractSearchResultsFromDom(records, {
+        maxHotelsPerQuery: 5,
+        checkInDate: '2026-09-11',
+        checkOutDate: '2026-09-14',
+        adults: 2,
+        currency: 'USD',
+    });
+    assert.equal(mismatchedRows[0].dateVerified, false);
+
+    // HTML fixture extraction also works without CSS class selectors
+    const htmlFixture = `
+        <div data-checkin="2026-09-10" data-checkout="2026-09-14" data-adults="2">
+            <a href="/travel/hotels/entity/ChIJDelta123456789?curr=USD" aria-label="Hotel Delta, $275">Hotel Delta $275</a>
+        </div>
+    `;
+    const htmlRows = extractSearchResultsFromDom(htmlFixture, {
+        checkInDate: '2026-09-10',
+        checkOutDate: '2026-09-14',
+        adults: 2,
+        currency: 'USD',
+    });
+    assert.equal(htmlRows.length, 1);
+    assert.equal(htmlRows[0].name, 'Hotel Delta');
+    assert.equal(htmlRows[0].price, 275);
+    assert.equal(htmlRows[0].dateVerified, true);
+});
+
+test('extractEntityOtaRates normalizes rates and computes bestPrice and officialPrice', () => {
+    const entityFixture = {
+        hotelName: 'The Plaza Hotel',
+        entityId: 'ChIJN1t_tDeuEmsRUsoyG83frY4',
+        pageContext: {
+            displayedCheckIn: '2026-09-10',
+            displayedCheckOut: '2026-09-14',
+            displayedAdults: 2,
+        },
+        otaRates: [
+            {
+                provider: 'Expedia',
+                price: '$440',
+                price2: '$515',
+                isOfficial: false,
+                otaUrl: 'https://www.expedia.com/h1',
+            },
+            {
+                provider: 'Fairmont Hotels',
+                price: '$465',
+                price2: '$540',
+                isOfficial: true,
+                otaUrl: 'https://www.fairmont.com/plaza',
+            },
+            {
+                provider: 'Sold Out Partner',
+                price: null,
+                price2: null,
+                otaUrl: 'https://www.example.com',
+            },
+        ],
+    };
+
+    const result = extractEntityOtaRates(entityFixture, {
+        checkInDate: '2026-09-10',
+        checkOutDate: '2026-09-14',
+        adults: 2,
+        currency: 'USD',
+    });
+
+    assert.equal(result.dateVerified, true);
+    assert.equal(result.bestPrice, 440);
+    assert.equal(result.officialPrice, 465);
+    assert.equal(result.otaRates.length, 2);
+    assert.equal(result.otaRates[0].provider, 'Expedia');
+    assert.equal(result.otaRates[1].isOfficial, true);
+
+    // HTML entity fixture verification
+    const entityHtml = `
+        <section data-checkin="2026-09-10" data-checkout="2026-09-14" data-adults="2">
+            <a data-provider="Booking.com" href="https://www.booking.com/hotel/us/plaza.html">$445 <span>$520</span></a>
+            <a data-provider="Plaza Official" data-official="true" href="https://www.theplazany.com/">$460 Official site</a>
+        </section>
+    `;
+    const htmlRates = extractEntityOtaRates(entityHtml, {
+        checkInDate: '2026-09-10',
+        checkOutDate: '2026-09-14',
+        adults: 2,
+        currency: 'USD',
+    });
+    assert.equal(htmlRates.dateVerified, true);
+    assert.equal(htmlRates.bestPrice, 445);
+    assert.equal(htmlRates.officialPrice, 460);
+    assert.equal(htmlRates.otaRates.length, 2);
+});
+
+test('mergeExtractionResults prioritizes RPC, falls back to DOM, and blocks empty or unverified-date emissions', () => {
+    // Search hybrid merge (RPC first, DOM fills gaps and appends missing hotels)
+    const searchMerged = mergeExtractionResults({
+        mode: 'search',
+        maxHotelsPerQuery: 3,
+        dateContext: { dateVerified: true },
+        rpcItems: [
+            { name: 'Hotel Alpha', entityId: 'ChIJAlpha123456789', price: 210, currency: 'USD' },
+        ],
+        domItems: [
+            { name: 'Hotel Alpha', entityId: 'ChIJAlpha123456789', price: 215, rating: 4.5, dateVerified: true },
+            { name: 'Hotel Beta', entityId: 'ChIJBeta1234567890', price: 300, dateVerified: true },
+        ],
+    });
+
+    assert.equal(searchMerged.valid, true);
+    assert.equal(searchMerged.sourceUsed, 'hybrid');
+    assert.equal(searchMerged.items.length, 2);
+    assert.equal(searchMerged.items[0].price, 210); // RPC kept
+    assert.equal(searchMerged.items[0].rating, 4.5); // DOM backfilled
+    assert.equal(searchMerged.items[0].source, 'rpc+dom');
+    assert.equal(searchMerged.items[1].source, 'dom');
+
+    // Entity hybrid merge
+    const entityMerged = mergeExtractionResults({
+        mode: 'entity',
+        dateContext: {
+            checkInDate: '2026-09-10',
+            checkOutDate: '2026-09-14',
+            adults: 2,
+            displayedCheckIn: '2026-09-10',
+            displayedCheckOut: '2026-09-14',
+            displayedAdults: 2,
+        },
+        rpcItems: {
+            hotelName: 'Hotel Alpha',
+            entityId: 'ChIJAlpha123456789',
+            otaRates: [
+                { provider: 'Booking.com', price: 205, price2: 245, currency: 'USD', isOfficial: false, otaUrl: null },
+            ],
+        },
+        domItems: {
+            dateVerified: true,
+            otaRates: [
+                { provider: 'Booking.com', price: 210, price2: 245, currency: 'USD', isOfficial: false, otaUrl: 'https://www.booking.com/alpha' },
+                { provider: 'Hotel Alpha Official', price: 220, price2: 260, currency: 'USD', isOfficial: true, otaUrl: 'https://alpha.example.com' },
+            ],
+        },
+    });
+
+    assert.equal(entityMerged.valid, true);
+    assert.equal(entityMerged.bestPrice, 205);
+    assert.equal(entityMerged.officialPrice, 220);
+    assert.equal(entityMerged.otaRates[0].otaUrl, 'https://www.booking.com/alpha');
+
+    // Unverified-date guard suppresses items so wrong-date rates are never emitted as valid
+    const unverifiedBlocked = mergeExtractionResults({
+        mode: 'search',
+        dateContext: {
+            checkInDate: '2026-09-10',
+            checkOutDate: '2026-09-14',
+            adults: 3,
+            displayedCheckIn: '2026-09-10',
+            displayedCheckOut: '2026-09-14',
+            displayedAdults: 2,
+        },
+        rpcItems: [{ name: 'Hotel Alpha', entityId: 'ChIJAlpha123456789', price: 210 }],
+    });
+    assert.equal(unverifiedBlocked.valid, false);
+    assert.equal(unverifiedBlocked.reason, 'unverified_dates');
+    assert.deepEqual(unverifiedBlocked.items, []);
+    assert.equal(unverifiedBlocked.rejectedCount, 1);
+
+    // Zero-item guard
+    const emptyBlocked = mergeExtractionResults({
+        mode: 'entity',
+        dateContext: { dateVerified: true },
+        rpcItems: [],
+        domItems: [],
+    });
+    assert.equal(emptyBlocked.valid, false);
+    assert.equal(emptyBlocked.reason, 'empty_extraction');
+    assert.deepEqual(emptyBlocked.otaRates, []);
+});
+
+test('parsePriceValue and verifyStayContext handle European numbers and missing observed adults', () => {
+    assert.deepEqual(parsePriceValue('€1.249,50'), { amount: 1249.5, currency: 'EUR' });
+    assert.deepEqual(parsePriceValue('$1,299'), { amount: 1299, currency: 'USD' });
+
+    assert.deepEqual(
+        verifyStayContext(
+            { checkInDate: '2026-09-10', checkOutDate: '2026-09-14', adults: 2 },
+            { displayedCheckIn: '2026-09-10', displayedCheckOut: '2026-09-14' },
+        ),
+        { dateVerified: false, reason: 'missing_observed_adults' },
+    );
+});
+
+test('Slice 4 regression: decodeEntityIdFromQs, Number of travelers matching, and /travel/lodging/clk vs /aclk filtering', () => {
+    const sampleUrl = '/travel/search?q=Seattle%20hotels&qs=MidDaGtJMktiTXVvbUR0NU03R2cwdlp5OHhNV3hrZUhSMk5HZHNFQUU4AA&hl=en';
+    assert.equal(decodeEntityIdFromQs(sampleUrl), 'ChkI2KbMuomDt5M7Gg0vZy8xMWxkeHR2NGdsEAE');
+    assert.equal(decodeEntityIdFromQs(''), null);
+    assert.equal(decodeEntityIdFromQs('not-base64-entity'), null);
+
+    // Verify "Number of travelers. Current number of travelers is 2." vs broken stepper text
+    assert.deepEqual(
+        verifyStayContext(
+            { checkInDate: '2027-02-10', checkOutDate: '2027-02-12', adults: 2 },
+            {
+                displayedCheckIn: 'Wed, Feb 10',
+                displayedCheckOut: 'Fri, Feb 12',
+                displayedAdults: 'Number of travelers. Current number of travelers is 2.',
+            },
+        ),
+        { dateVerified: true, reason: null },
+    );
+    assert.deepEqual(
+        verifyStayContext(
+            { checkInDate: '2027-02-10', checkOutDate: '2027-02-12', adults: 2 },
+            {
+                displayedCheckIn: 'Wed, Feb 10',
+                displayedCheckOut: 'Fri, Feb 12',
+                displayedAdults: 'Remove adult22Add adult',
+            },
+        ),
+        { dateVerified: false, reason: 'missing_observed_adults' },
+    );
+
+    // Search DOM decoding from /travel/search?...&qs=...
+    const searchFromQs = extractSearchResultsFromDom(
+        {
+            pageContext: {
+                displayedCheckIn: 'Wed, Feb 10',
+                displayedCheckOut: 'Fri, Feb 12',
+                displayedAdults: 'Number of travelers. Current number of travelers is 2.',
+            },
+            items: [
+                {
+                    name: 'Coast Seattle Downtown Hotel by APA',
+                    href: sampleUrl,
+                    priceText: '$112',
+                    rating: '4.0',
+                    reviewCount: '2.2K',
+                },
+            ],
+        },
+        { checkInDate: '2027-02-10', checkOutDate: '2027-02-12', adults: 2, currency: 'USD' },
+    );
+    assert.equal(searchFromQs.length, 1);
+    assert.equal(searchFromQs[0].entityId, 'ChkI2KbMuomDt5M7Gg0vZy8xMWxkeHR2NGdsEAE');
+    assert.equal(searchFromQs[0].reviewCount, 2200);
+    assert.equal(searchFromQs[0].dateVerified, true);
+
+    // Reject Google Review CIHM0og... positional tuples so review snippets never masquerade as hotels
+    const reviewFiltered = parseBatchexecutePayloads([
+        [
+            'reviews',
+            [
+                ['ChdDSUhNMG9nS0VJQ0FnSUM3cEppRXNBRRAB', 'Room with refrigerator, microwave, stove and cooking tools.', 5],
+                ['ChdDSUhNMG9nS0VJbmZuTGUwcm83R2xBRRAB', 'a month ago', 5],
+            ],
+        ],
+    ]);
+    assert.equal(reviewFiltered.hotels.length, 0);
+
+    // Entity HTML fixture: /travel/lodging/clk kept and deduplicated; /aclk sponsored nearby hotel ignored
+    const liveLikeEntityHtml = `
+        <div data-checkin="2027-02-10" data-checkout="2027-02-12" aria-label="Number of travelers. Current number of travelers is 2.">
+            <a href="/travel/lodging/clk?pc=abc123"><span>Coast Seattle Downtown Hotel by APA</span><span>Official Site</span><span>$120</span><span>$245</span></a>
+            <a href="/travel/lodging/clk?pc=def456"><span>Traveluro</span><span>$105</span></a>
+            <a href="/travel/lodging/clk?pc=def456"><span>Traveluro</span><span>Total per night</span><span>$105</span><span>$218</span></a>
+            <a data-provider="Sponsored Nearby Hotel" href="/aclk?sa=l&ad=1">$299</a>
+        </div>
+    `;
+    const parsedEntity = extractEntityOtaRates(liveLikeEntityHtml, {
+        checkInDate: '2027-02-10',
+        checkOutDate: '2027-02-12',
+        adults: 2,
+        currency: 'USD',
+    });
+    assert.equal(parsedEntity.dateVerified, true);
+    assert.equal(parsedEntity.otaRates.length, 2);
+    assert.equal(parsedEntity.bestPrice, 105);
+    assert.equal(parsedEntity.officialPrice, 120);
+    assert.equal(parsedEntity.otaRates[0].provider, 'Traveluro');
+    assert.equal(parsedEntity.otaRates[0].price2, 218);
+    assert.equal(parsedEntity.otaRates[0].otaUrl, 'https://www.google.com/travel/lodging/clk?pc=def456');
+    assert.equal(parsedEntity.otaRates[1].isOfficial, true);
+});

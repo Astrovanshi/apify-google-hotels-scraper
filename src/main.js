@@ -1,0 +1,672 @@
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { validateInput } from './proxyConfig.js';
+import {
+    decodeEntityIdFromQs,
+    detectPageBlock,
+    extractEntityOtaRates,
+    extractSearchResultsFromDom,
+    mergeExtractionResults,
+    parseBatchexecutePayloads,
+    verifyStayContext,
+} from './extractor.js';
+import {
+    buildInitialRequests,
+    buildProxyConfigurationOptions,
+    buildResidentialRetryRequest,
+    computeChargeDecision,
+    createRunInfoTracker,
+    prepareDatasetItems,
+    shouldFallbackToResidential,
+} from './crawlerHelpers.js';
+
+/**
+ * Attempts bounded UI synchronization on live Google Hotels for Check-in, Check-out,
+ * Travelers, and Currency when URL query params were ignored by Google's SPA.
+ * Never throws on missing controls; downstream `verifyStayContext()` enforces fail-closed safety.
+ *
+ * @param {import('playwright').Page} page
+ * @param {{ checkInDate: string, checkOutDate: string, adults: number, currency: string }} userData
+ * @param {Record<string, any>} [log]
+ */
+async function syncGoogleHotelsUi(page, userData, log) {
+    if (typeof page.locator !== 'function') {
+        return { changed: false };
+    }
+
+    let changed = false;
+
+    try {
+        await page.locator('input[aria-label*="Check-in" i]').first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
+
+        // 1. Sync Check-in & Check-out dates if Google SPA defaulted them
+        const currentStay = await page.evaluate(() => {
+            const checkInEl = document.querySelector('input[aria-label="Check-in"], input[aria-label*="Check-in" i]');
+            const checkOutEl = document.querySelector('input[aria-label="Check-out"], input[aria-label*="Check-out" i]');
+            const travEl = document.querySelector('[role="button"][aria-label*="Number of travelers" i]');
+            return {
+                displayedCheckIn: checkInEl?.value || checkInEl?.getAttribute('aria-label') || undefined,
+                displayedCheckOut: checkOutEl?.value || checkOutEl?.getAttribute('aria-label') || undefined,
+                displayedAdults: travEl?.getAttribute('aria-label') || undefined,
+            };
+        });
+
+        const dateCheck = verifyStayContext(
+            { checkInDate: userData.checkInDate, checkOutDate: userData.checkOutDate },
+            currentStay,
+        );
+
+        if (!dateCheck.dateVerified) {
+            const checkInInput = page.locator('input[aria-label="Check-in"], input[aria-label*="Check-in" i]').first();
+            if (await checkInInput.count() > 0) {
+                await checkInInput.click({ timeout: 3000 });
+                await page.waitForTimeout?.(500);
+
+                const selectIsoDate = async (isoDate) => {
+                    for (let step = 0; step < 14; step += 1) {
+                        const targetDay = page.locator(`[data-iso="${isoDate}"]:visible`).first();
+                        if (await targetDay.count() > 0) {
+                            await targetDay.click({ timeout: 3000 });
+                            return true;
+                        }
+                        const nextBtn = page.locator('[role="dialog"] button[aria-label="Next"]:visible, [role="dialog"] button[aria-label*="Next month" i]:visible').last();
+                        if (await nextBtn.count() === 0) {
+                            break;
+                        }
+                        await nextBtn.click({ timeout: 2000 });
+                        await page.waitForTimeout?.(250);
+                    }
+                    return false;
+                };
+
+                const pickedIn = await selectIsoDate(userData.checkInDate);
+                await page.waitForTimeout?.(250);
+                const pickedOut = pickedIn ? await selectIsoDate(userData.checkOutDate) : false;
+
+                if (pickedIn && pickedOut) {
+                    changed = true;
+                    const doneBtn = page.locator('[role="dialog"] button:has-text("Done"):visible, button:has-text("Done"):visible').first();
+                    if (await doneBtn.count() > 0) {
+                        await doneBtn.click({ timeout: 3000 });
+                    }
+                    await page.waitForLoadState?.('networkidle', { timeout: 6000 }).catch(() => {});
+                    await page.waitForTimeout?.(1200);
+                } else {
+                    await page.keyboard?.press?.('Escape').catch(() => {});
+                }
+            }
+        }
+
+        // 2. Sync adult count if different from requested adults
+        const travLabel = await page.evaluate(() => {
+            return document.querySelector('[role="button"][aria-label*="Number of travelers" i]')?.getAttribute('aria-label') || '';
+        });
+        const travMatch = /Current number of travelers is\s*(\d+)/i.exec(travLabel);
+        const currentAdults = travMatch ? Number(travMatch[1]) : null;
+        if (currentAdults !== null && currentAdults !== userData.adults && Math.abs(userData.adults - currentAdults) <= 15) {
+            const travBtn = page.locator('[role="button"][aria-label*="Number of travelers" i]:visible').first();
+            if (await travBtn.count() > 0) {
+                await travBtn.click({ timeout: 3000 });
+                await page.waitForTimeout?.(300);
+                const delta = userData.adults - currentAdults;
+                const btnSel = delta > 0 ? 'button[aria-label="Add adult"]:visible' : 'button[aria-label="Remove adult"]:visible';
+                const stepper = page.locator(btnSel).first();
+                for (let i = 0; i < Math.abs(delta); i += 1) {
+                    if (await stepper.count() === 0) {
+                        break;
+                    }
+                    await stepper.click({ timeout: 2000 });
+                    await page.waitForTimeout?.(150);
+                }
+                const doneBtn = page.locator('button:has-text("Done"):visible').first();
+                if (await doneBtn.count() > 0) {
+                    await doneBtn.click({ timeout: 2000 });
+                } else {
+                    await page.keyboard?.press?.('Escape').catch(() => {});
+                }
+                changed = true;
+                await page.waitForLoadState?.('networkidle', { timeout: 5000 }).catch(() => {});
+                await page.waitForTimeout?.(800);
+            }
+        }
+
+        // 3. Sync Currency via footer Currency button or Main menu -> Change currency
+        if (userData.currency) {
+            const currentCurr = await page.evaluate(() => {
+                const btns = [...document.querySelectorAll('button')];
+                const currButton = btns.find((b) => /Currency/i.test(b.innerText || ''));
+                const match = /([A-Z]{3})\s*$/.exec((currButton?.innerText || '').trim());
+                return match ? match[1] : null;
+            });
+
+            if (!currentCurr || currentCurr !== userData.currency) {
+                let openedCurrDialog = false;
+                const currBtn = page.locator('button:has-text("Currency"):visible').first();
+                if (await currBtn.count() > 0) {
+                    await currBtn.scrollIntoViewIfNeeded?.().catch(() => {});
+                    await currBtn.click({ timeout: 3000 });
+                    openedCurrDialog = true;
+                } else {
+                    const menuBtn = page.locator('[role="button"][aria-label="Main menu"]').first();
+                    if (await menuBtn.count() > 0) {
+                        await menuBtn.click({ timeout: 3000 });
+                        const menuCurr = page.locator('[role="link"][aria-label="Change currency"]:visible').first();
+                        await menuCurr.waitFor?.({ state: 'visible', timeout: 3000 }).catch(() => {});
+                        if (await menuCurr.count() > 0) {
+                            await menuCurr.click({ timeout: 3000 });
+                            openedCurrDialog = true;
+                        }
+                    }
+                }
+
+                if (openedCurrDialog) {
+                    const option = page
+                        .locator('[role="dialog"] label, [role="dialog"] [role="radio"]')
+                        .filter({ hasText: new RegExp(`${userData.currency}$`) })
+                        .first();
+                    await option.waitFor?.({ state: 'visible', timeout: 3000 }).catch(() => {});
+                    if (await option.count() > 0) {
+                        await option.click({ timeout: 3000 });
+                        await page.waitForTimeout?.(200);
+                        const doneBtn = page.locator('[role="dialog"] button:has-text("Done"):visible').first();
+                        if (await doneBtn.count() > 0) {
+                            await doneBtn.click({ timeout: 3000 });
+                        }
+                        changed = true;
+                        await page.waitForTimeout?.(800);
+                        await page.waitForFunction?.(
+                            (targetCurr) => {
+                                const b = [...document.querySelectorAll('button')].find((x) => /Currency/i.test(x.innerText || ''));
+                                return Boolean(b && b.innerText.trim().endsWith(targetCurr));
+                            },
+                            userData.currency,
+                            { timeout: 6000 },
+                        ).catch(() => {});
+                        await page.waitForLoadState?.('networkidle', { timeout: 6000 }).catch(() => {});
+                        await page.waitForTimeout?.(1500);
+                    } else {
+                        await page.keyboard?.press?.('Escape').catch(() => {});
+                    }
+                }
+            }
+        }
+    } catch (err) {
+        log?.debug?.(`Non-fatal UI sync fallback (${err instanceof Error ? err.message : String(err)})`);
+    }
+
+    return { changed };
+}
+
+/**
+ * Extracts semantic DOM records and observed date/guest controls inside the Playwright page context.
+ * Avoids brittle obfuscated CSS classes by reading ARIA attributes, hrefs, and data-* semantics.
+ *
+ * @param {import('playwright').Page} page
+ * @param {'search' | 'entity'} mode
+ */
+async function collectDomSnapshot(page, mode) {
+    return page.evaluate((targetMode) => {
+        const cleanText = (el) => (el?.innerText || el?.textContent || '').replace(/\s+/g, ' ').trim();
+
+        const checkInInput = document.querySelector(
+            'input[aria-label="Check-in"], input[aria-label*="Check-in" i], [role="button"][aria-label*="Check-in" i], [data-checkin]',
+        );
+        const checkOutInput = document.querySelector(
+            'input[aria-label="Check-out"], input[aria-label*="Check-out" i], [role="button"][aria-label*="Check-out" i], [data-checkout]',
+        );
+        const guestsControl = document.querySelector(
+            '[role="button"][aria-label*="Number of travelers" i], [data-adults], [aria-label*="guest" i], [aria-label*="adult" i]',
+        );
+
+        const pageContext = {
+            displayedCheckIn: checkInInput?.getAttribute('data-checkin')
+                || checkInInput?.value
+                || checkInInput?.getAttribute('aria-label')
+                || cleanText(checkInInput)
+                || undefined,
+            displayedCheckOut: checkOutInput?.getAttribute('data-checkout')
+                || checkOutInput?.value
+                || checkOutInput?.getAttribute('aria-label')
+                || cleanText(checkOutInput)
+                || undefined,
+            displayedAdults: guestsControl?.getAttribute('data-adults')
+                || guestsControl?.getAttribute('aria-label')
+                || cleanText(guestsControl)
+                || undefined,
+        };
+
+        if (targetMode === 'search') {
+            const byGroupKey = new Map();
+            const anchors = document.querySelectorAll('a[href*="/travel/hotels/entity/"], a[href*="/travel/search?"][href*="qs="]');
+
+            for (const anchor of anchors) {
+                const href = anchor.getAttribute('href') || '';
+                if (!href) {
+                    continue;
+                }
+                let groupKey = href;
+                const entityPathMatch = /\/travel\/hotels\/entity\/(Ch[A-Za-z0-9_-]{4,})/.exec(href);
+                if (entityPathMatch) {
+                    groupKey = `entity:${entityPathMatch[1]}`;
+                } else {
+                    const qsMatch = /[?&]qs=([^&]+)/.exec(href);
+                    if (qsMatch) {
+                        groupKey = `qs:${qsMatch[1]}`;
+                    }
+                }
+
+                const rawAria = (anchor.getAttribute('aria-label') || '').trim();
+                const isSecondaryAnchor = !rawAria
+                    || /^(?:Prices starting|View prices|Photos for|\d(?:\.\d)? out of 5|Amenities)/i.test(rawAria);
+
+                const card = anchor.closest('c-wiz, [role="listitem"], article, li') || anchor.parentElement || anchor;
+                const cardText = cleanText(card);
+                const priceMatch = cardText.match(/(?:US\$|CA\$|AU\$|C\$|A\$|[$€£₹¥])\s*\d[\d,.]*/);
+                const ariaReviewMatch = rawAria.match(/([1-5](?:\.\d)?)\s+out of 5 stars from\s+([\d,]+)\s+reviews/i);
+                const ratingReviewsMatch = cardText.match(/\b([1-5]\.\d)\s*\(([\d,.]+K?)\)/i);
+                const ratingVal = ariaReviewMatch?.[1] ?? ratingReviewsMatch?.[1] ?? cardText.match(/\b([1-5]\.\d)\b/)?.[1] ?? null;
+                const reviewVal = ariaReviewMatch?.[2] ?? ratingReviewsMatch?.[2] ?? null;
+                const classMatch = cardText.match(/\b([1-5]-star hotel)\b/i);
+
+                const existing = byGroupKey.get(groupKey);
+                if (existing) {
+                    // Enrich missing metadata from sibling anchors without overwriting the clean title.
+                    byGroupKey.set(groupKey, {
+                        ...existing,
+                        priceText: existing.priceText ?? (priceMatch ? priceMatch[0] : null),
+                        rating: existing.rating ?? ratingVal,
+                        reviewCount: existing.reviewCount ?? reviewVal,
+                        hotelClass: existing.hotelClass ?? (classMatch ? classMatch[1] : null),
+                    });
+                    if (isSecondaryAnchor) {
+                        continue;
+                    }
+                }
+
+                if (isSecondaryAnchor) {
+                    continue;
+                }
+
+                const name = rawAria
+                    .replace(/(?:US\$|CA\$|AU\$|C\$|A\$|[$€£₹¥])\s*\d[\d,.]*.*/i, '')
+                    .replace(/\s*[,|-]\s*$/, '')
+                    .trim();
+
+                if (name) {
+                    byGroupKey.set(groupKey, {
+                        name,
+                        href,
+                        priceText: priceMatch ? priceMatch[0] : existing?.priceText ?? null,
+                        rating: ratingVal ?? existing?.rating ?? null,
+                        reviewCount: reviewVal ?? existing?.reviewCount ?? null,
+                        hotelClass: classMatch ? classMatch[1] : existing?.hotelClass ?? null,
+                    });
+                }
+            }
+
+            return { pageContext, items: [...byGroupKey.values()] };
+        }
+
+        // Entity mode: collect outbound OTA offer rows from /travel/lodging/clk (excluding /aclk nearby hotel ads).
+        const hotelName = [...document.querySelectorAll('h1, [role="heading"][aria-level="1"]')]
+            .map(cleanText)
+            .find(Boolean) || null;
+        const entityMatch = window.location.pathname.match(/\/travel\/hotels\/entity\/(Ch[A-Za-z0-9_-]{4,})/);
+        const entityId = entityMatch ? entityMatch[1] : null;
+
+        const byOfferKey = new Map();
+        const offerNodes = document.querySelectorAll(
+            'a[href^="/travel/lodging/clk"], a[href^="/travel/clk"], [data-provider]',
+        );
+
+        const getLeafTexts = (root) => {
+            const out = [];
+            const walk = (el) => {
+                if (!el.children || el.children.length === 0) {
+                    const t = cleanText(el);
+                    if (t) {
+                        out.push(t);
+                    }
+                } else {
+                    for (const child of el.children) {
+                        walk(child);
+                    }
+                }
+            };
+            walk(root);
+            return out;
+        };
+
+        for (const node of offerNodes) {
+            const href = node.getAttribute('href') || node.querySelector('a')?.getAttribute('href') || null;
+            if (href && /^\/aclk\b/i.test(href)) {
+                continue;
+            }
+
+            const row = node.closest('[role="listitem"], li, tr, div') || node;
+            const rowText = cleanText(row);
+            const leafTexts = getLeafTexts(node);
+
+            const firstNonPriceLeaf = leafTexts.find(
+                (t) => !/^(?:Official Site|Total per night|Nightly price.*|Stay total.*|Visit site|Get price|,|·)$/i.test(t)
+                    && !/(?:US\$|CA\$|AU\$|C\$|A\$|[$€£₹¥])\s*\d/.test(t),
+            );
+
+            const provider = (
+                node.getAttribute('data-provider')
+                || firstNonPriceLeaf
+                || node.getAttribute('aria-label')
+                || ''
+            ).trim();
+
+            const priceSourceText = leafTexts.length > 0 ? leafTexts.join(' ') : rowText;
+            const allPrices = [...priceSourceText.matchAll(/(?:US\$|CA\$|AU\$|C\$|A\$|[$€£₹¥])\s*\d[\d,.]*/g)].map((m) => m[0]);
+            const uniquePrices = [...new Set(allPrices)];
+            const isOfficial = node.getAttribute('data-official') === 'true'
+                || leafTexts.some((t) => /\bofficial\s*(?:site|website)?\b/i.test(t))
+                || /\bofficial\s*(?:site|website)?\b/i.test(rowText);
+
+            if (provider && uniquePrices.length > 0) {
+                const candidate = {
+                    provider,
+                    price: uniquePrices[0],
+                    price2: uniquePrices.length > 1 ? uniquePrices[uniquePrices.length - 1] : null,
+                    isOfficial,
+                    otaUrl: href,
+                };
+                const key = `${provider.toLowerCase()}|${isOfficial ? '1' : '0'}`;
+                const existing = byOfferKey.get(key);
+                if (!existing || (!existing.price2 && candidate.price2)) {
+                    byOfferKey.set(key, candidate);
+                }
+            }
+        }
+
+        return { hotelName, entityId, pageContext, otaRates: [...byOfferKey.values()] };
+    }, mode);
+}
+
+/**
+ * Executes the hybrid Google Hotels scraper Actor.
+ * Accepts optional dependency overrides (`Actor`, `PlaywrightCrawler`) for deterministic testing.
+ *
+ * @param {{
+ *   Actor?: Record<string, any>,
+ *   PlaywrightCrawler?: new (opts: Record<string, any>) => { run: (reqs: any[]) => Promise<void> },
+ * }} [deps]
+ */
+export async function runActor(deps = {}) {
+    const Actor = deps.Actor ?? (await import('apify')).Actor;
+    const PlaywrightCrawler = deps.PlaywrightCrawler ?? (await import('crawlee')).PlaywrightCrawler;
+
+    let validatedInput = null;
+    let runTracker = createRunInfoTracker(null);
+    let actorInitialized = false;
+
+    await Actor.init();
+    actorInitialized = true;
+
+    try {
+        const rawInput = await Actor.getInput();
+        validatedInput = validateInput(rawInput, { requireTargets: true });
+        runTracker = createRunInfoTracker(validatedInput);
+
+        const { initialTier, requests } = buildInitialRequests(validatedInput);
+        const residentialRetryQueue = [];
+        const dataset = typeof Actor.openDataset === 'function' ? await Actor.openDataset() : Actor;
+
+        /**
+         * Runs one PlaywrightCrawler pass for a specific proxy tier.
+         *
+         * @param {{ useResidential: boolean, countryCode: string, reason: string }} tier
+         * @param {Array<{ url: string, uniqueKey: string, userData: Record<string, any> }>} passRequests
+         */
+        const executePass = async (tier, passRequests) => {
+            if (!passRequests || passRequests.length === 0) {
+                return;
+            }
+
+            const proxyConfiguration = await Actor.createProxyConfiguration(
+                buildProxyConfigurationOptions(tier),
+            );
+
+            const payloadsByKey = new Map();
+            const listenersByKey = new Map();
+
+            const crawler = new PlaywrightCrawler({
+                proxyConfiguration,
+                maxRequestRetries: 1,
+                navigationTimeoutSecs: 45,
+                requestHandlerTimeoutSecs: 90,
+                preNavigationHooks: [
+                    async ({ page, request }) => {
+                        const captured = [];
+                        payloadsByKey.set(request.uniqueKey, captured);
+
+                        const onResponse = async (res) => {
+                            try {
+                                const resUrl = res.url();
+                                if (/batchexecute|TravelFrontendUi/i.test(resUrl)) {
+                                    const body = await res.text();
+                                    captured.push(body);
+                                }
+                            } catch {
+                                // Response body may be unavailable on redirects/aborts; ignore safely.
+                            }
+                        };
+
+                        listenersByKey.set(request.uniqueKey, onResponse);
+                        if (typeof page.on === 'function') {
+                            page.on('response', onResponse);
+                        }
+                    },
+                ],
+                requestHandler: async ({ page, request, response, log }) => {
+                    const { userData } = request;
+                    runTracker.recordAttempt(userData.proxyTier);
+
+                    try {
+                        if (typeof page.waitForLoadState === 'function') {
+                            await page.waitForLoadState('networkidle', { timeout: 8000 }).catch(() => {});
+                        }
+
+                        const status = typeof response?.status === 'function' ? response.status() : (response?.status ?? 200);
+                        const currentUrl = typeof page.url === 'function' ? page.url() : request.url;
+                        const html = typeof page.content === 'function' ? await page.content() : '';
+                        const bodyText = typeof page.evaluate === 'function'
+                            ? await page.evaluate(() => document.body?.innerText || '')
+                            : '';
+
+                        const blockCheck = detectPageBlock({
+                            html,
+                            text: bodyText,
+                            url: currentUrl,
+                            status,
+                        });
+
+                        if (blockCheck.blocked) {
+                            const fallback = shouldFallbackToResidential({ userData });
+                            runTracker.recordBlock({ willRetryResidential: fallback.retry });
+
+                            if (fallback.retry) {
+                                log?.info?.(`Blocked on datacenter (${blockCheck.reason}); queuing RESIDENTIAL retry for "${userData.target}".`);
+                                residentialRetryQueue.push(buildResidentialRetryRequest(request, fallback.nextTier));
+                                return;
+                            }
+
+                            runTracker.recordFailure({
+                                mode: userData.mode,
+                                target: userData.target,
+                                reason: blockCheck.reason || 'blocked',
+                                proxyTier: userData.proxyTier,
+                                retriedWithResidential: Boolean(userData.isBlockedRetry),
+                            });
+                            return;
+                        }
+
+                        const capturedPayloads = payloadsByKey.get(request.uniqueKey) ?? [];
+                        const preSyncCount = capturedPayloads.length;
+                        const syncResult = await syncGoogleHotelsUi(page, userData, log);
+                        if (syncResult?.changed && preSyncCount > 0) {
+                            capturedPayloads.splice(0, preSyncCount);
+                        }
+
+                        const domSnapshot = await collectDomSnapshot(page, userData.mode);
+                        const rpcParsed = parseBatchexecutePayloads(capturedPayloads);
+
+                        const domParsed = userData.mode === 'search'
+                            ? extractSearchResultsFromDom(domSnapshot, {
+                                maxHotelsPerQuery: userData.maxHotelsPerQuery,
+                                checkInDate: userData.checkInDate,
+                                checkOutDate: userData.checkOutDate,
+                                adults: userData.adults,
+                                currency: userData.currency,
+                            })
+                            : extractEntityOtaRates(domSnapshot, {
+                                checkInDate: userData.checkInDate,
+                                checkOutDate: userData.checkOutDate,
+                                adults: userData.adults,
+                                currency: userData.currency,
+                            });
+
+                        const merged = mergeExtractionResults({
+                            mode: userData.mode,
+                            maxHotelsPerQuery: userData.maxHotelsPerQuery,
+                            rpcItems: rpcParsed,
+                            domItems: domParsed,
+                            dateContext: {
+                                checkInDate: userData.checkInDate,
+                                checkOutDate: userData.checkOutDate,
+                                adults: userData.adults,
+                                displayedCheckIn: domSnapshot?.pageContext?.displayedCheckIn,
+                                displayedCheckOut: domSnapshot?.pageContext?.displayedCheckOut,
+                                displayedAdults: domSnapshot?.pageContext?.displayedAdults,
+                            },
+                        });
+
+                        if (!merged.valid) {
+                            const isDateFailure = merged.reason === 'unverified_dates';
+                            const fallback = shouldFallbackToResidential({ userData });
+
+                            if (fallback.retry) {
+                                runTracker.recordBlock({
+                                    isBlock: false,
+                                    willRetryResidential: true,
+                                    unverifiedDates: isDateFailure,
+                                });
+                                log?.info?.(`Invalid extraction (${merged.reason}); queuing RESIDENTIAL retry for "${userData.target}".`);
+                                residentialRetryQueue.push(buildResidentialRetryRequest(request, fallback.nextTier));
+                                return;
+                            }
+
+                            runTracker.recordFailure({
+                                mode: userData.mode,
+                                target: userData.target,
+                                reason: merged.reason || 'invalid_extraction',
+                                proxyTier: userData.proxyTier,
+                                retriedWithResidential: Boolean(userData.isBlockedRetry),
+                                unverifiedDates: isDateFailure,
+                            });
+                            return;
+                        }
+
+                        const itemsToPush = prepareDatasetItems({ merged, userData });
+                        const chargeDecision = computeChargeDecision({
+                            blocked: false,
+                            merged,
+                            itemsToPush,
+                        });
+
+                        if (!chargeDecision.shouldCharge) {
+                            runTracker.recordFailure({
+                                mode: userData.mode,
+                                target: userData.target,
+                                reason: chargeDecision.reason || 'no_items_to_push',
+                                proxyTier: userData.proxyTier,
+                                retriedWithResidential: Boolean(userData.isBlockedRetry),
+                            });
+                            return;
+                        }
+
+                        await dataset.pushData(itemsToPush);
+
+                        let chargeLimitReached = false;
+                        if (typeof Actor.charge === 'function') {
+                            const chargeRes = await Actor.charge({
+                                eventName: chargeDecision.eventName,
+                                count: chargeDecision.count,
+                            });
+                            chargeLimitReached = Boolean(chargeRes?.eventChargeLimitReached);
+                        }
+
+                        runTracker.recordSuccess({
+                            itemsCount: itemsToPush.length,
+                            chargedCount: chargeDecision.count,
+                            chargeLimitReached,
+                        });
+                    } finally {
+                        const onResponse = listenersByKey.get(request.uniqueKey);
+                        if (onResponse && typeof page.off === 'function') {
+                            page.off('response', onResponse);
+                        }
+                        listenersByKey.delete(request.uniqueKey);
+                        payloadsByKey.delete(request.uniqueKey);
+                    }
+                },
+                failedRequestHandler: async ({ request, error }) => {
+                    const { userData } = request;
+                    const fallback = shouldFallbackToResidential({ userData });
+                    if (fallback.retry) {
+                        runTracker.recordBlock({ willRetryResidential: true });
+                        residentialRetryQueue.push(buildResidentialRetryRequest(request, fallback.nextTier));
+                        return;
+                    }
+                    runTracker.recordFailure({
+                        mode: userData.mode,
+                        target: userData.target,
+                        reason: error?.message || 'navigation_failed',
+                        proxyTier: userData.proxyTier,
+                        retriedWithResidential: Boolean(userData.isBlockedRetry),
+                    });
+                },
+            });
+
+            await crawler.run(passRequests);
+        };
+
+        await executePass(initialTier, requests);
+
+        if (residentialRetryQueue.length > 0) {
+            const retryTier = residentialRetryQueue[0].userData.proxyTier;
+            await executePass(retryTier, residentialRetryQueue);
+        }
+
+        const runInfo = runTracker.finalize();
+        await Actor.setValue('RUN_INFO', runInfo);
+        await Actor.exit({
+            statusMessage: `Status: ${runInfo.status} | Items: ${runInfo.stats.datasetItemsPushed} | Charged: ${runInfo.stats.chargedEvents}`,
+        });
+    } catch (err) {
+        runTracker.recordFatalError(err);
+        if (actorInitialized) {
+            const runInfo = runTracker.finalize();
+            await Actor.setValue('RUN_INFO', runInfo);
+            if (typeof Actor.fail === 'function') {
+                await Actor.fail(err instanceof Error ? err.message : String(err));
+            } else {
+                await Actor.exit({ exitCode: 1, statusMessage: err instanceof Error ? err.message : String(err) });
+            }
+        }
+        throw err;
+    }
+}
+
+const isEntrypoint = Boolean(process.argv[1])
+    && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+
+if (isEntrypoint) {
+    runActor().catch((err) => {
+        console.error(err);
+        process.exitCode = 1;
+    });
+}
