@@ -15,5 +15,8 @@
     "apify": "^3.2.6",
     "crawlee": "^3.11.5",
     "playwright": "1.66.1"
+  },
+  "overrides": {
+    "linkedom": "0.18.12"
   }
 }
