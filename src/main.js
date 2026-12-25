@@ -37,7 +37,14 @@ async function syncGoogleHotelsUi(page, userData, log) {
     let changed = false;
 
     try {
-        await page.locator('input[aria-label*="Check-in" i]').first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
+        // Dismiss in-page consent banner if shown on datacenter/EU IPs before interacting with date controls
+        const consentBtn = page.locator('button:has-text("Accept all"):visible, button:has-text("Reject all"):visible').first();
+        if (await consentBtn.count() > 0) {
+            await consentBtn.click({ timeout: 2500 }).catch(() => {});
+            await page.waitForTimeout?.(500);
+        }
+
+        await page.locator('input[aria-label*="Check-in" i]:visible').first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
 
         // 1. Sync Check-in & Check-out dates if Google SPA defaulted them
         const currentStay = await page.evaluate(() => {
@@ -57,10 +64,10 @@ async function syncGoogleHotelsUi(page, userData, log) {
         );
 
         if (!dateCheck.dateVerified) {
-            const checkInInput = page.locator('input[aria-label="Check-in"], input[aria-label*="Check-in" i]').first();
+            const checkInInput = page.locator('input[aria-label="Check-in"]:visible, input[aria-label*="Check-in" i]:visible').first();
             if (await checkInInput.count() > 0) {
                 await checkInInput.click({ timeout: 3000 });
-                await page.waitForTimeout?.(500);
+                await page.waitForTimeout?.(400);
 
                 const selectIsoDate = async (isoDate) => {
                     for (let step = 0; step < 14; step += 1) {
@@ -69,7 +76,7 @@ async function syncGoogleHotelsUi(page, userData, log) {
                             await targetDay.click({ timeout: 3000 });
                             return true;
                         }
-                        const nextBtn = page.locator('[role="dialog"] button[aria-label="Next"]:visible, [role="dialog"] button[aria-label*="Next month" i]:visible').last();
+                        const nextBtn = page.locator('[role="dialog"]:visible button[aria-label="Next"]:visible, [role="dialog"]:visible button[aria-label*="Next month" i]:visible').last();
                         if (await nextBtn.count() === 0) {
                             break;
                         }
@@ -85,7 +92,7 @@ async function syncGoogleHotelsUi(page, userData, log) {
 
                 if (pickedIn && pickedOut) {
                     changed = true;
-                    const doneBtn = page.locator('[role="dialog"] button:has-text("Done"):visible, button:has-text("Done"):visible').first();
+                    const doneBtn = page.locator('[role="dialog"]:visible button:has-text("Done"):visible, button:has-text("Done"):visible').first();
                     if (await doneBtn.count() > 0) {
                         await doneBtn.click({ timeout: 3000 });
                     }
@@ -161,14 +168,14 @@ async function syncGoogleHotelsUi(page, userData, log) {
 
                 if (openedCurrDialog) {
                     const option = page
-                        .locator('[role="dialog"] label, [role="dialog"] [role="radio"]')
+                        .locator('[role="dialog"]:visible label, [role="dialog"]:visible [role="radio"]')
                         .filter({ hasText: new RegExp(`${userData.currency}$`) })
                         .first();
                     await option.waitFor?.({ state: 'visible', timeout: 3000 }).catch(() => {});
                     if (await option.count() > 0) {
                         await option.click({ timeout: 3000 });
                         await page.waitForTimeout?.(200);
-                        const doneBtn = page.locator('[role="dialog"] button:has-text("Done"):visible').first();
+                        const doneBtn = page.locator('[role="dialog"]:visible button:has-text("Done"):visible').first();
                         if (await doneBtn.count() > 0) {
                             await doneBtn.click({ timeout: 3000 });
                         }
@@ -261,7 +268,7 @@ async function collectDomSnapshot(page, mode) {
 
                 const card = anchor.closest('c-wiz, [role="listitem"], article, li') || anchor.parentElement || anchor;
                 const cardText = cleanText(card);
-                const priceMatch = cardText.match(/(?:US\$|CA\$|AU\$|C\$|A\$|[$€£₹¥])\s*\d[\d,.]*/);
+                const priceMatch = cardText.match(/(?:US\$|CA\$|AU\$|C\$|A\$|[$€£₹¥])\s*\d[\d,.]*(?:\s*(?:Cr|L|K))?\b/i);
                 const ariaReviewMatch = rawAria.match(/([1-5](?:\.\d)?)\s+out of 5 stars from\s+([\d,]+)\s+reviews/i);
                 const ratingReviewsMatch = cardText.match(/\b([1-5]\.\d)\s*\(([\d,.]+K?)\)/i);
                 const ratingVal = ariaReviewMatch?.[1] ?? ratingReviewsMatch?.[1] ?? cardText.match(/\b([1-5]\.\d)\b/)?.[1] ?? null;
@@ -310,7 +317,7 @@ async function collectDomSnapshot(page, mode) {
         // Entity mode: collect outbound OTA offer rows from /travel/lodging/clk (excluding /aclk nearby hotel ads).
         const hotelName = [...document.querySelectorAll('h1, [role="heading"][aria-level="1"]')]
             .map(cleanText)
-            .find(Boolean) || null;
+            .find((t) => Boolean(t) && !/\b\d[\d,]*\s+results?\b/i.test(t)) || null;
         const entityMatch = window.location.pathname.match(/\/travel\/hotels\/entity\/(Ch[A-Za-z0-9_-]{4,})/);
         const entityId = entityMatch ? entityMatch[1] : null;
 
@@ -439,14 +446,17 @@ export async function runActor(deps = {}) {
                 navigationTimeoutSecs: 45,
                 requestHandlerTimeoutSecs: 90,
                 preNavigationHooks: [
-                    async ({ page, request }) => {
+                    async ({ page, request }, gotoOptions) => {
+                        if (gotoOptions && typeof gotoOptions === 'object') {
+                            gotoOptions.waitUntil = 'domcontentloaded';
+                        }
                         const captured = [];
                         payloadsByKey.set(request.uniqueKey, captured);
 
                         const onResponse = async (res) => {
                             try {
                                 const resUrl = res.url();
-                                if (/batchexecute|TravelFrontendUi/i.test(resUrl)) {
+                                if (/\/batchexecute\b/i.test(resUrl)) {
                                     const body = await res.text();
                                     captured.push(body);
                                 }
@@ -509,6 +519,13 @@ export async function runActor(deps = {}) {
                         const syncResult = await syncGoogleHotelsUi(page, userData, log);
                         if (syncResult?.changed && preSyncCount > 0) {
                             capturedPayloads.splice(0, preSyncCount);
+                        }
+
+                        if (typeof page.locator === 'function') {
+                            const resultSelector = userData.mode === 'search'
+                                ? 'a[href*="/travel/search?"][href*="qs="][aria-label], a[href*="/travel/hotels/entity/"]'
+                                : 'a[href^="/travel/lodging/clk"], a[href^="/travel/clk"]';
+                            await page.locator(resultSelector).first().waitFor({ state: 'attached', timeout: 8000 }).catch(() => {});
                         }
 
                         const domSnapshot = await collectDomSnapshot(page, userData.mode);

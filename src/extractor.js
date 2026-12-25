@@ -168,7 +168,7 @@ export function parsePriceValue(raw, fallbackCurrency = null) {
         detectedCurrency = isoMatch[1];
     }
 
-    const numTokenMatch = /(\d{1,3}(?:[.,\s]\d{3})*(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)/.exec(trimmed);
+    const numTokenMatch = /(\d{1,3}(?:[.,\s]\d{3})*(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)\s*(Cr|L|K)?\b/i.exec(trimmed);
     if (!numTokenMatch) {
         return null;
     }
@@ -188,9 +188,18 @@ export function parsePriceValue(raw, fallbackCurrency = null) {
         }
     }
 
-    const amount = Number(numStr);
+    let amount = Number(numStr);
     if (!Number.isFinite(amount) || amount < 0) {
         return null;
+    }
+
+    const suffix = numTokenMatch[2]?.toLowerCase();
+    if (suffix === 'cr') {
+        amount = Math.round(amount * 10_000_000);
+    } else if (suffix === 'l') {
+        amount = Math.round(amount * 100_000);
+    } else if (suffix === 'k') {
+        amount = Math.round(amount * 1_000);
     }
 
     return { amount, currency: detectedCurrency };
@@ -783,12 +792,15 @@ function tryParsePositionalHotelTuple(arr) {
     const prices = extractPositionalPrices(arr);
     const numericScalars = arr.filter((el) => typeof el === 'number' && Number.isFinite(el));
     const ratingCandidate = numericScalars.find((n) => n >= 1 && n <= 5 && !Number.isInteger(n)) ?? null;
-    const reviewCandidate = numericScalars.find((n) => Number.isInteger(n) && n >= 0 && n !== prices[0]?.amount && n !== prices[1]?.amount) ?? null;
+    const rawReviewCandidate = numericScalars.find((n) => Number.isInteger(n) && n >= 0 && n !== prices[0]?.amount && n !== prices[1]?.amount) ?? null;
+    const reviewCandidate = (ratingCandidate !== null && rawReviewCandidate !== null && rawReviewCandidate >= 5)
+        ? rawReviewCandidate
+        : null;
 
     const nestedRates = [];
     collectOtaRatesRecursive(arr, nestedRates, new WeakSet(), prices[0]?.currency ?? null);
 
-    if (prices.length === 0 && nestedRates.length === 0) {
+    if ((prices.length === 0 && nestedRates.length === 0) || (ratingCandidate === null && nestedRates.length === 0)) {
         return null;
     }
 

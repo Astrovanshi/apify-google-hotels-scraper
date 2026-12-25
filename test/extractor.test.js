@@ -376,6 +376,9 @@ test('mergeExtractionResults prioritizes RPC, falls back to DOM, and blocks empt
 test('parsePriceValue and verifyStayContext handle European numbers and missing observed adults', () => {
     assert.deepEqual(parsePriceValue('€1.249,50'), { amount: 1249.5, currency: 'EUR' });
     assert.deepEqual(parsePriceValue('$1,299'), { amount: 1299, currency: 'USD' });
+    assert.deepEqual(parsePriceValue('₹3.28L'), { amount: 328000, currency: 'INR' });
+    assert.deepEqual(parsePriceValue('₹1.5 Cr'), { amount: 15000000, currency: 'INR' });
+    assert.deepEqual(parsePriceValue('$1.2K'), { amount: 1200, currency: 'USD' });
 
     assert.deepEqual(
         verifyStayContext(
@@ -441,13 +444,14 @@ test('Slice 4 regression: decodeEntityIdFromQs, Number of travelers matching, an
     assert.equal(searchFromQs[0].reviewCount, 2200);
     assert.equal(searchFromQs[0].dateVerified, true);
 
-    // Reject Google Review CIHM0og... positional tuples so review snippets never masquerade as hotels
+    // Reject Google Review CIHM0og... and unrated vacation-rental positional tuples
     const reviewFiltered = parseBatchexecutePayloads([
         [
             'reviews',
             [
                 ['ChdDSUhNMG9nS0VJQ0FnSUM3cEppRXNBRRAB', 'Room with refrigerator, microwave, stove and cooking tools.', 5],
                 ['ChdDSUhNMG9nS0VJbmZuTGUwcm83R2xBRRAB', 'a month ago', 5],
+                ['ChoQIM-x-YTYtf27ARoNL2cvMTF6eHRoaDZrMhAC', 'Charming and Relaxing Private Apartment', '$121', 2],
             ],
         ],
     ]);
