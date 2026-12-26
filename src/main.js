@@ -13,6 +13,7 @@ import {
     verifyStayContext,
 } from './extractor.js';
 import {
+    buildFailureArtifactKeys,
     buildInitialRequests,
     buildProxyConfigurationOptions,
     buildResidentialRetryRequest,
@@ -23,15 +24,47 @@ import {
 } from './crawlerHelpers.js';
 
 /**
- * Logs every failed attempt (including both datacenter and residential retries) consistently.
+ * Logs every failed attempt (including both datacenter and residential retries) consistently,
+ * including expected vs decoded date mismatches and saved KVS diagnostic keys.
  *
  * @param {Record<string, any> | undefined} log
- * @param {{ mode: string, target: string, proxyTier?: { useResidential?: boolean } | null, reason: string, willRetry: boolean }} details
+ * @param {{
+ *   mode: string,
+ *   target: string,
+ *   proxyTier?: { useResidential?: boolean } | null,
+ *   reason: string,
+ *   willRetry: boolean,
+ *   mismatchDetails?: Array<{ name?: string, expectedCheckIn?: string | null, expectedCheckOut?: string | null, decodedCheckIn?: string | null, decodedCheckOut?: string | null }>,
+ *   screenshotKey?: string | null,
+ *   htmlKey?: string | null,
+ * }} details
  */
-function logAttemptFailure(log, { mode, target, proxyTier, reason, willRetry }) {
+function logAttemptFailure(log, {
+    mode,
+    target,
+    proxyTier,
+    reason,
+    willRetry,
+    mismatchDetails = [],
+    screenshotKey = null,
+    htmlKey = null,
+}) {
     const tierLabel = proxyTier?.useResidential ? 'RESIDENTIAL' : 'DATACENTER';
     const actionText = willRetry ? 'queuing RESIDENTIAL retry' : 'marking target FAILED (no push/charge)';
-    const message = `[${tierLabel} FAIL] mode=${mode} target="${target}" reason=${reason}; ${actionText}.`;
+    const parts = [`[${tierLabel} FAIL] mode=${mode} target="${target}" reason=${reason}; ${actionText}.`];
+
+    if (Array.isArray(mismatchDetails) && mismatchDetails.length > 0) {
+        const formatted = mismatchDetails.slice(0, 10).map((m) => (
+            `"${m.name || 'item'}": expected=${m.expectedCheckIn ?? '?'}..${m.expectedCheckOut ?? '?'} decoded=${m.decodedCheckIn ?? 'null'}..${m.decodedCheckOut ?? 'null'}`
+        )).join(' | ');
+        parts.push(`Date mismatches (${mismatchDetails.length}): ${formatted}`);
+    }
+
+    if (screenshotKey || htmlKey) {
+        parts.push(`Saved KVS artifacts: screenshot=${screenshotKey ?? 'none'} html=${htmlKey ?? 'none'}`);
+    }
+
+    const message = parts.join(' ');
     if (typeof log?.warning === 'function') {
         log.warning(message);
     } else if (typeof log?.warn === 'function') {
@@ -41,6 +74,51 @@ function logAttemptFailure(log, { mode, target, proxyTier, reason, willRetry }) 
     } else {
         console.warn(message);
     }
+}
+
+/**
+ * Captures and persists failure screenshot (PNG) and page HTML to Apify Key-Value Store.
+ *
+ * @param {Record<string, any>} Actor
+ * @param {Record<string, any> | undefined} page
+ * @param {{ proxyTier?: { useResidential?: boolean } | null, mode: string, target: string, attemptIndex: number }} meta
+ * @param {Record<string, any> | undefined} log
+ * @returns {Promise<{ screenshotKey: string | null, htmlKey: string | null }>}
+ */
+async function saveFailureArtifacts(Actor, page, meta, log) {
+    if (!Actor || typeof Actor.setValue !== 'function' || !page) {
+        return { screenshotKey: null, htmlKey: null };
+    }
+
+    const keys = buildFailureArtifactKeys(meta);
+    let screenshotKey = null;
+    let htmlKey = null;
+
+    if (typeof page.screenshot === 'function') {
+        try {
+            const shot = await page.screenshot({ fullPage: true });
+            if (shot) {
+                await Actor.setValue(keys.screenshotKey, shot, { contentType: 'image/png' });
+                screenshotKey = keys.screenshotKey;
+            }
+        } catch (err) {
+            log?.warning?.(`Failed to save failure screenshot (${err instanceof Error ? err.message : String(err)})`);
+        }
+    }
+
+    if (typeof page.content === 'function') {
+        try {
+            const html = await page.content();
+            if (typeof html === 'string' && html.length > 0) {
+                await Actor.setValue(keys.htmlKey, html, { contentType: 'text/html' });
+                htmlKey = keys.htmlKey;
+            }
+        } catch (err) {
+            log?.warning?.(`Failed to save failure HTML (${err instanceof Error ? err.message : String(err)})`);
+        }
+    }
+
+    return { screenshotKey, htmlKey };
 }
 
 /**
@@ -86,11 +164,11 @@ async function syncGoogleHotelsUi(page, userData, log) {
         // Dismiss in-page consent banner if shown on datacenter/EU IPs before interacting with date controls
         const consentBtn = page.locator('button:has-text("Accept all"):visible, button:has-text("Reject all"):visible').first();
         if (await consentBtn.count() > 0) {
-            await consentBtn.click({ timeout: 2500 }).catch(() => {});
+            await consentBtn.click({ timeout: 5000, noWaitAfter: true }).catch(() => {});
             await page.waitForTimeout?.(500);
         }
 
-        await page.locator('input[aria-label*="Check-in" i]:visible').first().waitFor({ state: 'visible', timeout: 5000 }).catch(() => {});
+        await page.locator('input[aria-label*="Check-in" i]:visible').first().waitFor({ state: 'visible', timeout: 8000 }).catch(() => {});
 
         // 1. Sync Check-in & Check-out dates if Google SPA defaulted them
         const currentStay = await page.evaluate(() => {
@@ -110,29 +188,60 @@ async function syncGoogleHotelsUi(page, userData, log) {
         );
 
         if (!dateCheck.dateVerified) {
-            const checkInInput = page.locator('input[aria-label="Check-in"]:visible, input[aria-label*="Check-in" i]:visible').first();
-            if (await checkInInput.count() > 0) {
-                await checkInInput.click({ timeout: 3000 });
-                await page.waitForTimeout?.(400);
+            const openDateDialog = async () => {
+                for (let openAttempt = 0; openAttempt < 2; openAttempt += 1) {
+                    await page.evaluate?.(() => window.scrollTo(0, 0)).catch(() => {});
+                    const checkInInput = page.locator('input[aria-label="Check-in"]:visible, input[aria-label*="Check-in" i]:visible').first();
+                    if (await checkInInput.count() === 0) {
+                        return false;
+                    }
+                    await checkInInput.scrollIntoViewIfNeeded?.().catch(() => {});
+                    await checkInInput.click({ timeout: 8000, noWaitAfter: true });
+                    try {
+                        await page.locator('[role="dialog"]:visible [data-iso]').first().waitFor({ state: 'visible', timeout: 4000 });
+                        return true;
+                    } catch {
+                        await page.waitForTimeout?.(400);
+                    }
+                }
+                return false;
+            };
 
+            const calendarOpened = await openDateDialog();
+            if (calendarOpened) {
                 const selectIsoDate = async (isoDate) => {
                     for (let step = 0; step < 14; step += 1) {
-                        const targetDay = page.locator(`[data-iso="${isoDate}"]:visible`).first();
-                        if (await targetDay.count() > 0) {
-                            await targetDay.click({ timeout: 3000 });
-                            return true;
-                        }
-
-                        const minVisibleIso = await page.evaluate(() => {
-                            const visibleDays = [...document.querySelectorAll('[role="dialog"] [data-iso]')]
-                                .filter((el) => el.offsetParent !== null)
+                        const clickedVisible = await page.evaluate((targetIso) => {
+                            const dialog = [...document.querySelectorAll('[role="dialog"]')].find((d) => {
+                                const r = d.getBoundingClientRect();
+                                return r.width > 100 && r.height > 100;
+                            });
+                            if (!dialog) {
+                                return { found: false, minIso: null };
+                            }
+                            const dr = dialog.getBoundingClientRect();
+                            const inBoundsDays = [...dialog.querySelectorAll('[data-iso]')].filter((el) => {
+                                const r = el.getBoundingClientRect();
+                                return r.width > 0 && r.height > 0 && r.left >= dr.left - 2 && r.right <= dr.right + 2;
+                            });
+                            const targetEl = inBoundsDays.find((el) => el.getAttribute('data-iso') === targetIso);
+                            if (targetEl) {
+                                const clickable = targetEl.querySelector('[role="button"], button') || targetEl;
+                                clickable.click();
+                                return { found: true, minIso: null };
+                            }
+                            const sortedIsos = inBoundsDays
                                 .map((el) => el.getAttribute('data-iso'))
                                 .filter(Boolean)
                                 .sort();
-                            return visibleDays[0] || null;
-                        }).catch(() => null);
+                            return { found: false, minIso: sortedIsos[0] || null };
+                        }, isoDate).catch(() => ({ found: false, minIso: null }));
 
-                        const needPrev = Boolean(minVisibleIso && isoDate < minVisibleIso);
+                        if (clickedVisible.found) {
+                            return true;
+                        }
+
+                        const needPrev = Boolean(clickedVisible.minIso && isoDate < clickedVisible.minIso);
                         const navBtn = needPrev
                             ? page.locator('[role="dialog"]:visible button[aria-label="Previous"]:visible, [role="dialog"]:visible button[aria-label*="Previous month" i]:visible').first()
                             : page.locator('[role="dialog"]:visible button[aria-label="Next"]:visible, [role="dialog"]:visible button[aria-label*="Next month" i]:visible').last();
@@ -140,23 +249,40 @@ async function syncGoogleHotelsUi(page, userData, log) {
                         if (await navBtn.count() === 0) {
                             break;
                         }
-                        await navBtn.click({ timeout: 2000 });
-                        await page.waitForTimeout?.(250);
+                        await navBtn.click({ timeout: 3000, noWaitAfter: true });
+                        await page.waitForTimeout?.(450);
                     }
                     return false;
                 };
 
                 const pickedIn = await selectIsoDate(userData.checkInDate);
-                await page.waitForTimeout?.(250);
-                const pickedOut = pickedIn ? await selectIsoDate(userData.checkOutDate) : false;
+                await page.waitForTimeout?.(350);
+                let pickedOut = pickedIn ? await selectIsoDate(userData.checkOutDate) : false;
+                await page.waitForTimeout?.(300);
 
-                if (pickedIn && pickedOut) {
-                    changed = true;
-                    const doneBtn = page.locator('[role="dialog"]:visible button:has-text("Done"):visible, button:has-text("Done"):visible').first();
-                    if (await doneBtn.count() > 0) {
-                        await doneBtn.click({ timeout: 3000 });
+                const doneBtn = page.locator('[role="dialog"]:visible button:has-text("Done"):visible, button:has-text("Done"):visible').first();
+                if (pickedIn && pickedOut && await doneBtn.count() > 0 && typeof doneBtn.isDisabled === 'function') {
+                    const isStillDisabled = await doneBtn.isDisabled().catch(() => false);
+                    if (isStillDisabled) {
+                        // Re-click checkOutDate once in case calendar animation swallowed first check-out click
+                        await page.waitForTimeout?.(300);
+                        pickedOut = await selectIsoDate(userData.checkOutDate);
+                        await page.waitForTimeout?.(300);
                     }
-                    await page.waitForLoadState?.('networkidle', { timeout: 6000 }).catch(() => {});
+                }
+
+                const canClickDone = pickedIn && pickedOut && (
+                    await doneBtn.count() === 0
+                    || typeof doneBtn.isDisabled !== 'function'
+                    || !(await doneBtn.isDisabled().catch(() => false))
+                );
+
+                if (canClickDone) {
+                    changed = true;
+                    if (await doneBtn.count() > 0) {
+                        await doneBtn.click({ timeout: 5000, noWaitAfter: true });
+                    }
+                    await page.waitForLoadState?.('networkidle', { timeout: 8000 }).catch(() => {});
                     await page.waitForTimeout?.(1000);
 
                     if (userData.mode === 'entity') {
@@ -179,7 +305,7 @@ async function syncGoogleHotelsUi(page, userData, log) {
                                 });
                             },
                             needles,
-                            { timeout: 6000 },
+                            { timeout: 10000 },
                         ).catch(() => {});
                     } else if (userData.mode === 'search') {
                         const [iy, im, id] = userData.checkInDate.split('-').map(Number);
@@ -190,8 +316,15 @@ async function syncGoogleHotelsUi(page, userData, log) {
                         ];
                         await page.waitForFunction?.(
                             (expectedSig) => {
-                                const links = [...document.querySelectorAll('a[href*="/travel/search?"][href*="ts="]')];
-                                return links.some((a) => {
+                                const primaryLinks = [...document.querySelectorAll('a[href*="/travel/search?"][href*="qs="][aria-label]')]
+                                    .filter((a) => {
+                                        const aria = (a.getAttribute('aria-label') || '').trim();
+                                        return aria && !/^(?:Prices starting|View prices|Photos for|Open |\d(?:\.\d)? out of 5|Amenities)/i.test(aria);
+                                    });
+                                if (primaryLinks.length === 0) {
+                                    return false;
+                                }
+                                return primaryLinks.every((a) => {
                                     try {
                                         const ts = new URL(a.getAttribute('href') || '', 'https://www.google.com').searchParams.get('ts');
                                         if (!ts) {
@@ -217,12 +350,15 @@ async function syncGoogleHotelsUi(page, userData, log) {
                                 });
                             },
                             sigBytes,
-                            { timeout: 6000 },
+                            { timeout: 12000 },
                         ).catch(() => {});
                     }
                 } else {
+                    log?.warning?.(`Date picker failed to select ${userData.checkInDate}..${userData.checkOutDate} (pickedIn=${pickedIn}, pickedOut=${pickedOut}).`);
                     await page.keyboard?.press?.('Escape').catch(() => {});
                 }
+            } else {
+                log?.warning?.(`Date picker calendar dialog did not open for ${userData.checkInDate}..${userData.checkOutDate}.`);
             }
         }
 
@@ -235,7 +371,7 @@ async function syncGoogleHotelsUi(page, userData, log) {
         if (currentAdults !== null && currentAdults !== userData.adults && Math.abs(userData.adults - currentAdults) <= 15) {
             const travBtn = page.locator('[role="button"][aria-label*="Number of travelers" i]:visible').first();
             if (await travBtn.count() > 0) {
-                await travBtn.click({ timeout: 3000 });
+                await travBtn.click({ timeout: 5000, noWaitAfter: true });
                 await page.waitForTimeout?.(300);
                 const delta = userData.adults - currentAdults;
                 const btnSel = delta > 0 ? 'button[aria-label="Add adult"]:visible' : 'button[aria-label="Remove adult"]:visible';
@@ -244,12 +380,12 @@ async function syncGoogleHotelsUi(page, userData, log) {
                     if (await stepper.count() === 0) {
                         break;
                     }
-                    await stepper.click({ timeout: 2000 });
+                    await stepper.click({ timeout: 3000, noWaitAfter: true });
                     await page.waitForTimeout?.(150);
                 }
                 const doneBtn = page.locator('button:has-text("Done"):visible').first();
                 if (await doneBtn.count() > 0) {
-                    await doneBtn.click({ timeout: 2000 });
+                    await doneBtn.click({ timeout: 3000, noWaitAfter: true });
                 } else {
                     await page.keyboard?.press?.('Escape').catch(() => {});
                 }
@@ -273,16 +409,16 @@ async function syncGoogleHotelsUi(page, userData, log) {
                 const currBtn = page.locator('button:has-text("Currency"):visible').first();
                 if (await currBtn.count() > 0) {
                     await currBtn.scrollIntoViewIfNeeded?.().catch(() => {});
-                    await currBtn.click({ timeout: 3000 });
+                    await currBtn.click({ timeout: 5000, noWaitAfter: true });
                     openedCurrDialog = true;
                 } else {
                     const menuBtn = page.locator('[role="button"][aria-label="Main menu"]').first();
                     if (await menuBtn.count() > 0) {
-                        await menuBtn.click({ timeout: 3000 });
+                        await menuBtn.click({ timeout: 5000, noWaitAfter: true });
                         const menuCurr = page.locator('[role="link"][aria-label="Change currency"]:visible').first();
                         await menuCurr.waitFor?.({ state: 'visible', timeout: 3000 }).catch(() => {});
                         if (await menuCurr.count() > 0) {
-                            await menuCurr.click({ timeout: 3000 });
+                            await menuCurr.click({ timeout: 5000, noWaitAfter: true });
                             openedCurrDialog = true;
                         }
                     }
@@ -295,11 +431,11 @@ async function syncGoogleHotelsUi(page, userData, log) {
                         .first();
                     await option.waitFor?.({ state: 'visible', timeout: 3000 }).catch(() => {});
                     if (await option.count() > 0) {
-                        await option.click({ timeout: 3000 });
+                        await option.click({ timeout: 5000, noWaitAfter: true });
                         await page.waitForTimeout?.(200);
                         const doneBtn = page.locator('[role="dialog"]:visible button:has-text("Done"):visible').first();
                         if (await doneBtn.count() > 0) {
-                            await doneBtn.click({ timeout: 3000 });
+                            await doneBtn.click({ timeout: 5000, noWaitAfter: true });
                         }
                         changed = true;
                         await page.waitForTimeout?.(800);
@@ -323,7 +459,12 @@ async function syncGoogleHotelsUi(page, userData, log) {
             }
         }
     } catch (err) {
-        log?.debug?.(`Non-fatal UI sync fallback (${err instanceof Error ? err.message : String(err)})`);
+        const msg = `UI sync error for ${userData.mode} (${err instanceof Error ? err.message : String(err)})`;
+        if (typeof log?.warning === 'function') {
+            log.warning(msg);
+        } else {
+            console.warn(msg);
+        }
     }
 
     return { changed };
@@ -584,6 +725,7 @@ export async function runActor(deps = {}) {
         const { initialTier, requests } = buildInitialRequests(validatedInput);
         const residentialRetryQueue = [];
         const dataset = typeof Actor.openDataset === 'function' ? await Actor.openDataset() : Actor;
+        let attemptCounter = 0;
 
         /**
          * Runs one PlaywrightCrawler pass for a specific proxy tier.
@@ -658,7 +800,14 @@ export async function runActor(deps = {}) {
                         });
 
                         if (blockCheck.blocked) {
+                            attemptCounter += 1;
                             const fallback = shouldFallbackToResidential({ userData });
+                            const artifacts = await saveFailureArtifacts(
+                                Actor,
+                                page,
+                                { mode: userData.mode, target: userData.target, proxyTier: userData.proxyTier, attemptIndex: attemptCounter },
+                                log,
+                            );
                             runTracker.recordBlock({ willRetryResidential: fallback.retry });
                             runTracker.recordAttemptFailure({
                                 mode: userData.mode,
@@ -666,6 +815,8 @@ export async function runActor(deps = {}) {
                                 reason: blockCheck.reason || 'blocked',
                                 proxyTier: userData.proxyTier,
                                 willRetryResidential: fallback.retry,
+                                screenshotKey: artifacts.screenshotKey,
+                                htmlKey: artifacts.htmlKey,
                             });
                             logAttemptFailure(log, {
                                 mode: userData.mode,
@@ -673,6 +824,8 @@ export async function runActor(deps = {}) {
                                 proxyTier: userData.proxyTier,
                                 reason: blockCheck.reason || 'blocked',
                                 willRetry: fallback.retry,
+                                screenshotKey: artifacts.screenshotKey,
+                                htmlKey: artifacts.htmlKey,
                             });
 
                             if (fallback.retry) {
@@ -686,6 +839,8 @@ export async function runActor(deps = {}) {
                                 reason: blockCheck.reason || 'blocked',
                                 proxyTier: userData.proxyTier,
                                 retriedWithResidential: Boolean(userData.isBlockedRetry),
+                                screenshotKey: artifacts.screenshotKey,
+                                htmlKey: artifacts.htmlKey,
                             });
                             return;
                         }
@@ -777,12 +932,20 @@ export async function runActor(deps = {}) {
                         });
 
                         if (!merged.valid) {
+                            attemptCounter += 1;
                             const isDateFailure = merged.reason === 'unverified_dates'
                                 || merged.reason === 'rate_link_date_mismatch'
                                 || merged.reason === 'missing_rate_link_dates'
                                 || merged.reason === 'search_price_date_mismatch'
                                 || merged.reason === 'missing_search_price_dates';
                             const fallback = shouldFallbackToResidential({ userData });
+                            const artifacts = await saveFailureArtifacts(
+                                Actor,
+                                page,
+                                { mode: userData.mode, target: userData.target, proxyTier: userData.proxyTier, attemptIndex: attemptCounter },
+                                log,
+                            );
+                            const mismatchDetails = Array.isArray(merged.mismatchDetails) ? merged.mismatchDetails : [];
 
                             runTracker.recordAttemptFailure({
                                 mode: userData.mode,
@@ -790,6 +953,9 @@ export async function runActor(deps = {}) {
                                 reason: merged.reason || 'invalid_extraction',
                                 proxyTier: userData.proxyTier,
                                 willRetryResidential: fallback.retry,
+                                mismatchDetails,
+                                screenshotKey: artifacts.screenshotKey,
+                                htmlKey: artifacts.htmlKey,
                             });
                             logAttemptFailure(log, {
                                 mode: userData.mode,
@@ -797,6 +963,9 @@ export async function runActor(deps = {}) {
                                 proxyTier: userData.proxyTier,
                                 reason: merged.reason || 'invalid_extraction',
                                 willRetry: fallback.retry,
+                                mismatchDetails,
+                                screenshotKey: artifacts.screenshotKey,
+                                htmlKey: artifacts.htmlKey,
                             });
 
                             if (fallback.retry) {
@@ -816,6 +985,9 @@ export async function runActor(deps = {}) {
                                 proxyTier: userData.proxyTier,
                                 retriedWithResidential: Boolean(userData.isBlockedRetry),
                                 unverifiedDates: isDateFailure,
+                                mismatchDetails,
+                                screenshotKey: artifacts.screenshotKey,
+                                htmlKey: artifacts.htmlKey,
                             });
                             return;
                         }
@@ -828,12 +1000,21 @@ export async function runActor(deps = {}) {
                         });
 
                         if (!chargeDecision.shouldCharge) {
+                            attemptCounter += 1;
+                            const artifacts = await saveFailureArtifacts(
+                                Actor,
+                                page,
+                                { mode: userData.mode, target: userData.target, proxyTier: userData.proxyTier, attemptIndex: attemptCounter },
+                                log,
+                            );
                             runTracker.recordAttemptFailure({
                                 mode: userData.mode,
                                 target: userData.target,
                                 reason: chargeDecision.reason || 'no_items_to_push',
                                 proxyTier: userData.proxyTier,
                                 willRetryResidential: false,
+                                screenshotKey: artifacts.screenshotKey,
+                                htmlKey: artifacts.htmlKey,
                             });
                             logAttemptFailure(log, {
                                 mode: userData.mode,
@@ -841,6 +1022,8 @@ export async function runActor(deps = {}) {
                                 proxyTier: userData.proxyTier,
                                 reason: chargeDecision.reason || 'no_items_to_push',
                                 willRetry: false,
+                                screenshotKey: artifacts.screenshotKey,
+                                htmlKey: artifacts.htmlKey,
                             });
                             runTracker.recordFailure({
                                 mode: userData.mode,
@@ -848,6 +1031,8 @@ export async function runActor(deps = {}) {
                                 reason: chargeDecision.reason || 'no_items_to_push',
                                 proxyTier: userData.proxyTier,
                                 retriedWithResidential: Boolean(userData.isBlockedRetry),
+                                screenshotKey: artifacts.screenshotKey,
+                                htmlKey: artifacts.htmlKey,
                             });
                             return;
                         }
@@ -877,16 +1062,25 @@ export async function runActor(deps = {}) {
                         payloadsByKey.delete(request.uniqueKey);
                     }
                 },
-                failedRequestHandler: async ({ request, error, log }) => {
+                failedRequestHandler: async ({ page, request, error, log }) => {
+                    attemptCounter += 1;
                     const { userData } = request;
                     const errReason = error?.message || 'navigation_failed';
                     const fallback = shouldFallbackToResidential({ userData });
+                    const artifacts = await saveFailureArtifacts(
+                        Actor,
+                        page,
+                        { mode: userData.mode, target: userData.target, proxyTier: userData.proxyTier, attemptIndex: attemptCounter },
+                        log,
+                    );
                     runTracker.recordAttemptFailure({
                         mode: userData.mode,
                         target: userData.target,
                         reason: errReason,
                         proxyTier: userData.proxyTier,
                         willRetryResidential: fallback.retry,
+                        screenshotKey: artifacts.screenshotKey,
+                        htmlKey: artifacts.htmlKey,
                     });
                     logAttemptFailure(log, {
                         mode: userData.mode,
@@ -894,6 +1088,8 @@ export async function runActor(deps = {}) {
                         proxyTier: userData.proxyTier,
                         reason: errReason,
                         willRetry: fallback.retry,
+                        screenshotKey: artifacts.screenshotKey,
+                        htmlKey: artifacts.htmlKey,
                     });
                     if (fallback.retry) {
                         runTracker.recordBlock({ willRetryResidential: true });
@@ -906,6 +1102,8 @@ export async function runActor(deps = {}) {
                         reason: errReason,
                         proxyTier: userData.proxyTier,
                         retriedWithResidential: Boolean(userData.isBlockedRetry),
+                        screenshotKey: artifacts.screenshotKey,
+                        htmlKey: artifacts.htmlKey,
                     });
                 },
             });

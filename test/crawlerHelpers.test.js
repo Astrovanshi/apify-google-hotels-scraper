@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+    buildFailureArtifactKeys,
     buildInitialRequests,
     buildProxyConfigurationOptions,
     buildResidentialRetryRequest,
@@ -168,6 +169,7 @@ test('runActor wires datacenter->residential fallback, zero-charge on block/unve
         const pushedItems = [];
         const charges = [];
         const kvs = new Map();
+        const kvsMeta = new Map();
         const proxyConfigsCreated = [];
         let exited = false;
         let failed = false;
@@ -188,8 +190,11 @@ test('runActor wires datacenter->residential fallback, zero-charge on block/unve
                 charges.push(payload);
                 return { eventChargeLimitReached: false };
             },
-            setValue: async (key, val) => {
+            setValue: async (key, val, opts) => {
                 kvs.set(key, val);
+                if (opts) {
+                    kvsMeta.set(key, opts);
+                }
             },
             exit: async () => {
                 exited = true;
@@ -215,6 +220,7 @@ test('runActor wires datacenter->residential fallback, zero-charge on block/unve
                         off: (evt) => listeners.delete(evt),
                         url: () => scenario.getPageState(req, isResidential).url,
                         content: async () => scenario.getPageState(req, isResidential).html,
+                        screenshot: async () => Buffer.from('fake-png-bytes'),
                         evaluate: async (fn, arg) => {
                             const state = scenario.getPageState(req, isResidential);
                             if (arg === undefined) {
@@ -252,7 +258,7 @@ test('runActor wires datacenter->residential fallback, zero-charge on block/unve
         return {
             mockActor,
             MockPlaywrightCrawler,
-            getState: () => ({ pushedItems, charges, kvs, proxyConfigsCreated, exited, failed }),
+            getState: () => ({ pushedItems, charges, kvs, kvsMeta, proxyConfigsCreated, exited, failed }),
         };
     };
 
@@ -424,6 +430,90 @@ test('runActor wires datacenter->residential fallback, zero-charge on block/unve
     assert.equal(loggedWarnings.length, 2);
     assert.match(loggedWarnings[0], /DATACENTER FAIL.*entity_list_page/);
     assert.match(loggedWarnings[1], /RESIDENTIAL FAIL.*entity_list_page/);
+
+    // Failure artifact KVS keys and Scenario 5: forced search_price_date_mismatch logs expected vs decoded ts= dates & saves PNG + HTML to KVS
+    const keys = buildFailureArtifactKeys({
+        proxyTier: { useResidential: true },
+        mode: 'search',
+        target: 'New York hotels',
+        attemptIndex: 2,
+    });
+    assert.equal(keys.screenshotKey, 'FAIL_RESIDENTIAL_search_New_York_hotels_2.png');
+    assert.equal(keys.htmlKey, 'FAIL_RESIDENTIAL_search_New_York_hotels_2.html');
+
+    const staleSearchTsUrl = 'https://www.google.com/travel/search?q=New%20York%20hotels&qs=CAEyIkNoVUluZWVnM1lER3F2dGhHZ2t2YlM4d05ESjVOMm9RQVE4AEgA&ts=CAEaNRoXEhUKCS9tLzAyXzI4NjoITmV3IFlvcmsaGhIaEhQKBwjrDxABGAYSBwjrDxABGAcYATICEAAqBwoFOgNJTlI';
+    const mismatchLogs = [];
+    const h5 = createMockHarness(
+        {
+            queries: ['New York hotels'],
+            checkInDate: '2026-12-31',
+            checkOutDate: '2027-01-01',
+            adults: 2,
+            proxyCountry: 'US',
+            enableResidentialFallback: true,
+        },
+        {
+            getPageState: (req) => ({
+                status: 200,
+                url: req.url,
+                html: '<html><body>New York hotels stale ts</body></html>',
+                bodyText: 'New York hotels stale ts',
+                domSnapshot: {
+                    pageContext: {
+                        displayedCheckIn: 'Thu, Dec 31',
+                        displayedCheckOut: 'Fri, Jan 1',
+                        displayedAdults: '2',
+                    },
+                    items: [{ name: 'The Plaza', href: staleSearchTsUrl, priceText: '$3542' }],
+                },
+            }),
+        },
+    );
+
+    const Base5 = h5.MockPlaywrightCrawler;
+    class MismatchCrawler extends Base5 {
+        async run(reqs) {
+            const origHandler = this.opts.requestHandler;
+            this.opts.requestHandler = async (ctx) => origHandler({
+                ...ctx,
+                page: {
+                    ...ctx.page,
+                    // Expose locator stub so requireBrowserPriceDates activates strictly like live Playwright
+                    locator: () => ({
+                        first: () => ({
+                            count: async () => 0,
+                            waitFor: async () => {},
+                        }),
+                    }),
+                },
+                log: {
+                    info: () => {},
+                    warning: (msg) => mismatchLogs.push(msg),
+                },
+            });
+            return super.run(reqs);
+        }
+    }
+
+    await runActor({ Actor: h5.mockActor, PlaywrightCrawler: MismatchCrawler });
+    const s5 = h5.getState();
+    assert.equal(s5.pushedItems.length, 0);
+    assert.equal(s5.charges.length, 0);
+    const failLogs = mismatchLogs.filter((m) => /FAIL/.test(m));
+    assert.equal(failLogs.length, 2);
+    assert.match(failLogs[0], /expected=2026-12-31\.\.2027-01-01 decoded=2027-01-06\.\.2027-01-07/);
+    assert.match(failLogs[1], /expected=2026-12-31\.\.2027-01-01 decoded=2027-01-06\.\.2027-01-07/);
+
+    const runInfo5 = s5.kvs.get('RUN_INFO');
+    assert.equal(runInfo5.status, 'FAILED');
+    assert.equal(runInfo5.attemptLogs.length, 2);
+    assert.equal(runInfo5.attemptLogs[0].mismatchDetails[0].decodedCheckIn, '2027-01-06');
+    assert.ok(s5.kvs.has(runInfo5.attemptLogs[0].screenshotKey));
+    assert.ok(s5.kvs.has(runInfo5.attemptLogs[0].htmlKey));
+    assert.equal(s5.kvsMeta.get(runInfo5.attemptLogs[0].screenshotKey).contentType, 'image/png');
+    assert.equal(s5.kvsMeta.get(runInfo5.attemptLogs[0].htmlKey).contentType, 'text/html');
+    assert.ok(s5.kvs.has(runInfo5.attemptLogs[1].screenshotKey));
+    assert.ok(s5.kvs.has(runInfo5.attemptLogs[1].htmlKey));
 });
 
 function MockPlaywrightCrawlerWithLog(harness, loggedWarnings) {

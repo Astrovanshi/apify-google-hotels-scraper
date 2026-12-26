@@ -708,7 +708,7 @@ export function verifySearchPriceDates(items, expectedCheckIn, expectedCheckOut,
 
     let checkedCount = 0;
     let matchedCount = 0;
-    let mismatchedCount = 0;
+    const mismatchedItems = [];
 
     for (const item of list) {
         if (!item || typeof item !== 'object') {
@@ -729,17 +729,24 @@ export function verifySearchPriceDates(items, expectedCheckIn, expectedCheckOut,
         if (inOk && outOk) {
             matchedCount += 1;
         } else {
-            mismatchedCount += 1;
+            mismatchedItems.push({
+                name: typeof item.name === 'string' ? item.name : 'unknown',
+                expectedCheckIn: expectedCheckIn ?? null,
+                expectedCheckOut: expectedCheckOut ?? null,
+                decodedCheckIn: extracted.checkInDate ?? null,
+                decodedCheckOut: extracted.checkOutDate ?? null,
+            });
         }
     }
 
-    if (mismatchedCount > 0) {
+    if (mismatchedItems.length > 0) {
         return {
             verified: false,
             reason: 'search_price_date_mismatch',
             checkedCount,
             matchedCount,
-            mismatchedCount,
+            mismatchedCount: mismatchedItems.length,
+            mismatchedItems,
         };
     }
 
@@ -749,7 +756,8 @@ export function verifySearchPriceDates(items, expectedCheckIn, expectedCheckOut,
             reason: 'missing_search_price_dates',
             checkedCount,
             matchedCount,
-            mismatchedCount,
+            mismatchedCount: 0,
+            mismatchedItems: [],
         };
     }
 
@@ -758,7 +766,8 @@ export function verifySearchPriceDates(items, expectedCheckIn, expectedCheckOut,
         reason: null,
         checkedCount,
         matchedCount,
-        mismatchedCount,
+        mismatchedCount: 0,
+        mismatchedItems: [],
     };
 }
 
@@ -2044,6 +2053,15 @@ export function mergeExtractionResults({
         );
 
         if (!resolvedDateVerified || !searchPriceCheck.verified) {
+            const mismatchDetails = searchPriceCheck.mismatchedItems.length > 0
+                ? searchPriceCheck.mismatchedItems
+                : [{
+                    name: 'page_stay_controls',
+                    expectedCheckIn: dateContext?.checkInDate ?? null,
+                    expectedCheckOut: dateContext?.checkOutDate ?? null,
+                    decodedCheckIn: dateContext?.displayedCheckIn ?? null,
+                    decodedCheckOut: dateContext?.displayedCheckOut ?? null,
+                }];
             return {
                 valid: false,
                 reason: !searchPriceCheck.verified
@@ -2054,6 +2072,7 @@ export function mergeExtractionResults({
                 dateVerified: false,
                 items: [],
                 rejectedCount: capped.length,
+                mismatchDetails,
             };
         }
 
@@ -2111,6 +2130,21 @@ export function mergeExtractionResults({
     );
 
     if (!resolvedDateVerified || !linkDateCheck.verified) {
+        const mismatchDetails = linkDateCheck.mismatchedLinks.length > 0
+            ? linkDateCheck.mismatchedLinks.map((m) => ({
+                name: m.provider,
+                expectedCheckIn: dateContext?.checkInDate ?? null,
+                expectedCheckOut: dateContext?.checkOutDate ?? null,
+                decodedCheckIn: m.observedCheckIn ?? null,
+                decodedCheckOut: m.observedCheckOut ?? null,
+            }))
+            : [{
+                name: 'page_stay_controls',
+                expectedCheckIn: dateContext?.checkInDate ?? null,
+                expectedCheckOut: dateContext?.checkOutDate ?? null,
+                decodedCheckIn: dateContext?.displayedCheckIn ?? null,
+                decodedCheckOut: dateContext?.displayedCheckOut ?? null,
+            }];
         return {
             valid: false,
             reason: !linkDateCheck.verified
@@ -2125,6 +2159,7 @@ export function mergeExtractionResults({
             bestPrice: null,
             officialPrice: null,
             rejectedCount: mergedRates.length,
+            mismatchDetails,
         };
     }
 

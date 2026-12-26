@@ -280,6 +280,36 @@ export function computeChargeDecision({ blocked = false, merged = null, itemsToP
 }
 
 /**
+ * Builds deterministic, Apify KVS-safe keys for failure screenshots and HTML snapshots.
+ *
+ * @param {{
+ *   proxyTier?: { useResidential?: boolean } | null,
+ *   mode?: string,
+ *   target?: string,
+ *   attemptIndex?: number,
+ * }} params
+ * @returns {{ screenshotKey: string, htmlKey: string }}
+ */
+export function buildFailureArtifactKeys({
+    proxyTier = null,
+    mode = 'unknown',
+    target = 'target',
+    attemptIndex = 1,
+} = {}) {
+    const tierTag = proxyTier?.useResidential ? 'RESIDENTIAL' : 'DATACENTER';
+    const modeTag = String(mode || 'unknown').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const slug = String(target || 'target')
+        .replace(/[^a-zA-Z0-9_-]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 48) || 'target';
+    const base = `FAIL_${tierTag}_${modeTag}_${slug}_${attemptIndex}`;
+    return {
+        screenshotKey: `${base}.png`,
+        htmlKey: `${base}.html`,
+    };
+}
+
+/**
  * Tracks execution telemetry across datacenter and residential passes to build `RUN_INFO`.
  *
  * @param {Record<string, any> | null} validatedInput
@@ -371,18 +401,31 @@ export function createRunInfoTracker(validatedInput, startedAt = new Date().toIS
             proxyTier = null,
             retriedWithResidential = false,
             unverifiedDates = false,
+            mismatchDetails = undefined,
+            screenshotKey = undefined,
+            htmlKey = undefined,
         }) {
             stats.failedTargets += 1;
             if (unverifiedDates) {
                 stats.unverifiedDateRejections += 1;
             }
-            failures.push({
+            const entry = {
                 mode,
                 target,
                 reason,
                 attemptTier: proxyTier?.useResidential ? 'RESIDENTIAL' : 'DATACENTER',
                 retriedWithResidential,
-            });
+            };
+            if (Array.isArray(mismatchDetails) && mismatchDetails.length > 0) {
+                entry.mismatchDetails = mismatchDetails;
+            }
+            if (screenshotKey) {
+                entry.screenshotKey = screenshotKey;
+            }
+            if (htmlKey) {
+                entry.htmlKey = htmlKey;
+            }
+            failures.push(entry);
         },
 
         /**
@@ -394,6 +437,9 @@ export function createRunInfoTracker(validatedInput, startedAt = new Date().toIS
          *   reason: string,
          *   proxyTier?: { useResidential?: boolean, reason?: string } | null,
          *   willRetryResidential?: boolean,
+         *   mismatchDetails?: unknown[],
+         *   screenshotKey?: string,
+         *   htmlKey?: string,
          * }} params
          */
         recordAttemptFailure({
@@ -402,15 +448,28 @@ export function createRunInfoTracker(validatedInput, startedAt = new Date().toIS
             reason,
             proxyTier = null,
             willRetryResidential = false,
+            mismatchDetails = undefined,
+            screenshotKey = undefined,
+            htmlKey = undefined,
         }) {
-            attemptLogs.push({
+            const entry = {
                 mode,
                 target,
                 tier: proxyTier?.useResidential ? 'RESIDENTIAL' : 'DATACENTER',
                 reason,
                 willRetryResidential,
                 timestamp: new Date().toISOString(),
-            });
+            };
+            if (Array.isArray(mismatchDetails) && mismatchDetails.length > 0) {
+                entry.mismatchDetails = mismatchDetails;
+            }
+            if (screenshotKey) {
+                entry.screenshotKey = screenshotKey;
+            }
+            if (htmlKey) {
+                entry.htmlKey = htmlKey;
+            }
+            attemptLogs.push(entry);
         },
 
         /**

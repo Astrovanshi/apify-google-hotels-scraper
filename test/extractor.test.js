@@ -702,6 +702,15 @@ test('Search mode verifies price dates from ts= protobuf and rejects input-box-o
     assert.equal(rejectedMismatch.valid, false);
     assert.equal(rejectedMismatch.reason, 'search_price_date_mismatch');
     assert.deepEqual(rejectedMismatch.items, []);
+    assert.deepEqual(rejectedMismatch.mismatchDetails, [
+        {
+            name: 'The Plaza',
+            expectedCheckIn: '2026-12-31',
+            expectedCheckOut: '2027-01-01',
+            decodedCheckIn: '2027-01-06',
+            decodedCheckOut: '2027-01-07',
+        },
+    ]);
 
     // Input box matching alone without ts= price dates fails when requirePriceDates=true
     assert.equal(
