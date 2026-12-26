@@ -417,7 +417,8 @@ function parseUrlDateParam(value, slashOrder = 'auto') {
         return toValidIsoDate(Number(dmyCompact[3]), Number(dmyCompact[2]), Number(dmyCompact[1]));
     }
 
-    const slashMatch = /^(\d{1,2})\/(\d{1,2})\/(20\d{2})$/.exec(trimmed);
+    // Dashed dates are read only when the caller knows the order is DD-MM-YYYY
+    const slashMatch = (slashOrder === 'dmy' ? /^(\d{1,2})[/-](\d{1,2})[/-](20\d{2})$/ : /^(\d{1,2})\/(\d{1,2})\/(20\d{2})$/).exec(trimmed);
     if (slashMatch) {
         const a = Number(slashMatch[1]);
         const b = Number(slashMatch[2]);
@@ -510,9 +511,13 @@ export function extractDatesFromOtaUrl(otaUrl) {
         let checkInDate = null;
         let checkOutDate = null;
 
-        for (const key of ['check_in', 'checkIn', 'checkin', 'check-in', 'startDate', 'ci', 'begin', 'arrival']) {
+        const dmyHost = parsed.hostname === 'besthoteldealsglobal.com' || parsed.hostname.endsWith('.besthoteldealsglobal.com')
+            ? 'dmy'
+            : undefined;
+
+        for (const key of ['check_in', 'checkIn', 'checkin', 'check-in', 'checkin-date', 'checkin_at', 'checkInDate', 'startDate', 'ci', 'CI', 'begin', 'arrival']) {
             const val = sp.get(key);
-            const dt = val ? parseUrlDateParam(val) : null;
+            const dt = val ? parseUrlDateParam(val, dmyHost) : null;
             if (dt) {
                 checkInDate = dt;
                 break;
@@ -529,9 +534,9 @@ export function extractDatesFromOtaUrl(otaUrl) {
             checkInDate = parseUrlDateParam(sp.get('checkinDate'), 'dmy');
         }
 
-        for (const key of ['check_out', 'checkOut', 'checkout', 'check-out', 'endDate', 'co', 'end']) {
+        for (const key of ['check_out', 'checkOut', 'checkout', 'check-out', 'checkout-date', 'checkout_at', 'checkOutDate', 'endDate', 'co', 'CO', 'end']) {
             const val = sp.get(key);
-            const dt = val ? parseUrlDateParam(val) : null;
+            const dt = val ? parseUrlDateParam(val, dmyHost) : null;
             if (dt) {
                 checkOutDate = dt;
                 break;
@@ -556,7 +561,7 @@ export function extractDatesFromOtaUrl(otaUrl) {
             }
         }
 
-        // Split Year/Month/Day params (Agoda CkInYear, müv checkinYear, Accor/Koddi dayIn/monthIn/yearIn/nightNb)
+        // Split Year/Month/Day params (Agoda CkInYear, müv checkinYear, Closest Hotel checkInYear, Accor/Koddi dayIn/monthIn/yearIn/nightNb)
         if (!checkInDate && sp.get('CkInYear') && sp.get('CkInMonth') && sp.get('CkInDay')) {
             checkInDate = toValidIsoDate(Number(sp.get('CkInYear')), Number(sp.get('CkInMonth')), Number(sp.get('CkInDay')));
         }
@@ -568,6 +573,12 @@ export function extractDatesFromOtaUrl(otaUrl) {
         }
         if (!checkOutDate && sp.get('checkoutYear') && sp.get('checkoutMonth') && sp.get('checkoutDay')) {
             checkOutDate = toValidIsoDate(Number(sp.get('checkoutYear')), Number(sp.get('checkoutMonth')), Number(sp.get('checkoutDay')));
+        }
+        if (!checkInDate && sp.get('checkInYear') && sp.get('checkInMonth') && sp.get('checkInDay')) {
+            checkInDate = toValidIsoDate(Number(sp.get('checkInYear')), Number(sp.get('checkInMonth')), Number(sp.get('checkInDay')));
+        }
+        if (!checkOutDate && sp.get('checkOutYear') && sp.get('checkOutMonth') && sp.get('checkOutDay')) {
+            checkOutDate = toValidIsoDate(Number(sp.get('checkOutYear')), Number(sp.get('checkOutMonth')), Number(sp.get('checkOutDay')));
         }
         if (!checkInDate && sp.get('yearIn') && sp.get('monthIn') && sp.get('dayIn')) {
             checkInDate = toValidIsoDate(Number(sp.get('yearIn')), Number(sp.get('monthIn')), Number(sp.get('dayIn')));
@@ -669,8 +680,8 @@ export function extractPriceAndTaxFromOtaUrl(otaUrl) {
         // Determine explicit currency in this partner URL (critical to avoid cross-currency mismatches)
         let currency = null;
         for (const currKey of [
-            'selected_currency', 'currency', 'Currency', 'mpg', 'curr',
-            'click_currency', 'currencyCode', 'moneda', 'USER-CURRENCY',
+            'display_currency', 'selected_currency', 'currency', 'Currency', 'mpg', 'curr',
+            'click_currency', 'quoted_currency', 'currencyCode', 'moneda', 'USER-CURRENCY',
             'hpa_u_currency', 'user_currency', 'wego_currency',
         ]) {
             const c = normalizeCurrencyOptional(sp.get(currKey));
@@ -685,6 +696,7 @@ export function extractPriceAndTaxFromOtaUrl(otaUrl) {
 
         let totalWithTax = null;
         for (const totalKey of [
+            'display_all_inclusive_price',
             'ext_price_total',
             'mpf',
             'br',
@@ -695,6 +707,7 @@ export function extractPriceAndTaxFromOtaUrl(otaUrl) {
             'priceDisplayedTotal',
             'hpa_d_total',
             'click_price_total',
+            'quoted_price',
             'ad-total',
             'refp',
             'preferredRate',

@@ -149,6 +149,8 @@ function buildExpectedDateNeedles(isoDate) {
         `${mm}%2F${dd}%2F${yyyy}`,
         `dayIn=${dd}&monthIn=${mm}&yearIn=${yyyy}`,
         `dayIn%3D${dd}%26monthIn%3D${mm}%26yearIn%3D${yyyy}`,
+        `checkInYear=${yyyy}&checkInMonth=${mm}&checkInDay=${dd}`,
+        `checkInYear%3D${yyyy}%26checkInMonth%3D${mm}%26checkInDay%3D${dd}`,
     ];
 }
 

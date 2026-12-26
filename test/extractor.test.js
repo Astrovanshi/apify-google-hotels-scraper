@@ -1088,3 +1088,28 @@ test('Per-row verification drops only failing providers, logs them, computes pro
     assert.equal(undatedOnlyLeft.reason, 'rate_link_date_mismatch');
     assert.deepEqual(undatedOnlyLeft.otaRates, []);
 });
+
+test('extractDatesFromOtaUrl reads partner formats seen in cloud run', () => {
+    const wrap = (u) => `https://www.google.com/travel/lodging/clk?pc=x&pcurl=${encodeURIComponent(u)}&s=y`;
+    const expected = { checkInDate: '2027-02-10', checkOutDate: '2027-02-14' };
+    for (const u of [
+        'https://www.super.com/travel/transition/?data=price%3D596&checkin_at=2027-02-10&checkout_at=2027-02-14',
+        'https://linkcenterus.derbysoftca.com/booking.htm?checkInDate=2027-02-10&checkOutDate=2027-02-14',
+        'https://www.travelup.com/h?CI=2027-02-10&CO=2027-02-14',
+        'https://besthoteldealsglobal.com/property/1?startDate=10-02-2027&endDate=14-02-2027',
+        'https://www.businesshotels.com/gha_landing.php?checkin-date=2027-02-10&checkout-date=2027-02-14',
+        'https://closesthotel.com/googleRedirMainSearch.php?checkInYear=2027&checkInMonth=02&checkInDay=10&checkOutYear=2027&checkOutMonth=02&checkOutDay=14',
+    ]) {
+        assert.deepStrictEqual(extractDatesFromOtaUrl(wrap(u)), expected, u);
+    }
+
+    // Super.com and Tripening Hotels price params parse cleanly
+    assert.deepStrictEqual(
+        extractPriceAndTaxFromOtaUrl(wrap('https://www.super.com/travel/transition/?display_currency=USD&display_all_inclusive_price=684.50&checkin_at=2027-02-10&checkout_at=2027-02-14')),
+        { totalWithTax: 684.5, tax: null, fees: 0, beforeTax: null, currency: 'USD' },
+    );
+    assert.deepStrictEqual(
+        extractPriceAndTaxFromOtaUrl(wrap('https://deals.tripening.com/en-us/searches/?checkin=2027-02-10&checkout=2027-02-14&quoted_price=806.61&quoted_currency=USD')),
+        { totalWithTax: 806.61, tax: null, fees: 0, beforeTax: null, currency: 'USD' },
+    );
+});
