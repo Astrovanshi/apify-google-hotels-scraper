@@ -247,14 +247,14 @@ test('extractEntityOtaRates normalizes rates and computes bestPrice and official
                 price: '$440',
                 price2: '$515',
                 isOfficial: false,
-                otaUrl: 'https://www.expedia.com/h1',
+                otaUrl: 'https://www.expedia.com/h1?checkin=2026-09-10&checkout=2026-09-14',
             },
             {
                 provider: 'Fairmont Hotels',
                 price: '$465',
                 price2: '$540',
                 isOfficial: true,
-                otaUrl: 'https://www.fairmont.com/plaza',
+                otaUrl: 'https://www.fairmont.com/plaza?checkin=2026-09-10&checkout=2026-09-14',
             },
             {
                 provider: 'Sold Out Partner',
@@ -282,8 +282,8 @@ test('extractEntityOtaRates normalizes rates and computes bestPrice and official
     // HTML entity fixture verification
     const entityHtml = `
         <section data-checkin="2026-09-10" data-checkout="2026-09-14" data-adults="2">
-            <a data-provider="Booking.com" href="https://www.booking.com/hotel/us/plaza.html">$445 <span>$520</span></a>
-            <a data-provider="Plaza Official" data-official="true" href="https://www.theplazany.com/">$460 Official site</a>
+            <a data-provider="Booking.com" href="https://www.booking.com/hotel/us/plaza.html?checkin=2026-09-10&amp;checkout=2026-09-14">$445 <span>$520</span></a>
+            <a data-provider="Plaza Official" data-official="true" href="https://www.theplazany.com/?checkin=2026-09-10&amp;checkout=2026-09-14">$460 Official site</a>
         </section>
     `;
     const htmlRates = extractEntityOtaRates(entityHtml, {
@@ -342,8 +342,8 @@ test('mergeExtractionResults prioritizes RPC, falls back to DOM, and blocks empt
         domItems: {
             dateVerified: true,
             otaRates: [
-                { provider: 'Booking.com', price: 210, price2: 245, currency: 'USD', isOfficial: false, otaUrl: 'https://www.booking.com/alpha' },
-                { provider: 'Hotel Alpha Official', price: 220, price2: 260, currency: 'USD', isOfficial: true, otaUrl: 'https://alpha.example.com' },
+                { provider: 'Booking.com', price: 210, price2: 245, currency: 'USD', isOfficial: false, otaUrl: 'https://www.booking.com/alpha?checkin=2026-09-10&checkout=2026-09-14' },
+                { provider: 'Hotel Alpha Official', price: 220, price2: 260, currency: 'USD', isOfficial: true, otaUrl: 'https://alpha.example.com?checkin=2026-09-10&checkout=2026-09-14' },
             ],
         },
     });
@@ -353,7 +353,7 @@ test('mergeExtractionResults prioritizes RPC, falls back to DOM, and blocks empt
     assert.equal(entityMerged.officialPrice, 220);
     assert.equal(entityMerged.otaRates[0].pricePerNight, 205);
     assert.equal(entityMerged.otaRates[0].totalStayWithTax, 820);
-    assert.equal(entityMerged.otaRates[0].otaUrl, 'https://www.booking.com/alpha');
+    assert.equal(entityMerged.otaRates[0].otaUrl, 'https://www.booking.com/alpha?checkin=2026-09-10&checkout=2026-09-14');
 
     // Unverified-date guard suppresses items so wrong-date rates are never emitted as valid
     const unverifiedBlocked = mergeExtractionResults({
@@ -472,9 +472,9 @@ test('Slice 4 regression: decodeEntityIdFromQs, Number of travelers matching, an
     // Entity HTML fixture: /travel/lodging/clk kept and deduplicated; /aclk sponsored nearby hotel ignored
     const liveLikeEntityHtml = `
         <div data-checkin="2027-02-10" data-checkout="2027-02-12" aria-label="Number of travelers. Current number of travelers is 2.">
-            <a href="/travel/lodging/clk?pc=abc123"><span>Coast Seattle Downtown Hotel by APA</span><span>Official Site</span><span>$120</span><span>$245</span></a>
-            <a href="/travel/lodging/clk?pc=def456"><span>Traveluro</span><span>$105</span></a>
-            <a href="/travel/lodging/clk?pc=def456"><span>Traveluro</span><span>Total per night</span><span>$105</span><span>$218</span></a>
+            <a href="/travel/lodging/clk?pc=abc123&amp;pcurl=https%3A%2F%2Fhotel.example.com%2F%3Fcheckin%3D2027-02-10%26checkout%3D2027-02-12"><span>Coast Seattle Downtown Hotel by APA</span><span>Official Site</span><span>$120</span><span>$245</span></a>
+            <a href="/travel/lodging/clk?pc=def456&amp;pcurl=https%3A%2F%2Fwww.traveluro.com%2F%3FcheckIn%3D2027-02-10%26checkOut%3D2027-02-12"><span>Traveluro</span><span>$105</span></a>
+            <a href="/travel/lodging/clk?pc=def456&amp;pcurl=https%3A%2F%2Fwww.traveluro.com%2F%3FcheckIn%3D2027-02-10%26checkOut%3D2027-02-12"><span>Traveluro</span><span>Total per night</span><span>$105</span><span>$218</span></a>
             <a data-provider="Sponsored Nearby Hotel" href="/aclk?sa=l&ad=1">$299</a>
         </div>
     `;
@@ -491,7 +491,7 @@ test('Slice 4 regression: decodeEntityIdFromQs, Number of travelers matching, an
     assert.equal(parsedEntity.otaRates[0].provider, 'Traveluro');
     assert.equal(parsedEntity.otaRates[0].pricePerNight, 105);
     assert.equal(parsedEntity.otaRates[0].totalStayWithTax, 218);
-    assert.equal(parsedEntity.otaRates[0].otaUrl, 'https://www.google.com/travel/lodging/clk?pc=def456');
+    assert.equal(parsedEntity.otaRates[0].otaUrl, 'https://www.google.com/travel/lodging/clk?pc=def456&pcurl=https%3A%2F%2Fwww.traveluro.com%2F%3FcheckIn%3D2027-02-10%26checkOut%3D2027-02-12');
     assert.equal(parsedEntity.otaRates[1].isOfficial, true);
 });
 
@@ -1000,7 +1000,42 @@ test('Per-row verification drops only failing providers, logs them, computes pro
     assert.equal(mergedPartial.lowCoverage, true);
     assert.equal(mergedPartial.droppedRates.length, 2);
 
-    // 2. When >= 3 verified providers remain, lowCoverage is false
+    // 2. Rows without readable date/price are kept with dateChecked=false/priceChecked=false, excluded from bestPrice/officialPrice/providerCount/lowCoverage
+    const goodTraveluroUrl = '/travel/lodging/clk?pcurl=https%3A%2F%2Fwww.traveluro.com%2F%3FcheckIn%3D2026-12-31%26checkOut%3D2027-01-01';
+    const mixedChecked = mergeExtractionResults({
+        mode: 'entity',
+        domItems: {
+            hotelName: 'Pod 51',
+            entityId: 'ChgI7amOooeH09krGgwvZy8xMnFmeHdsMWsQAQ',
+            otaRates: [
+                { provider: 'Clicktrip.com', pricePerNight: 310, totalStayWithTax: 310, otaUrl: 'https://clicktrip.com/hotels/details/abc' },
+                { provider: 'Pod 51 Official', pricePerNight: 330, totalStayWithTax: 330, isOfficial: true, otaUrl: 'https://pod51.example.com/book' },
+                { provider: 'Booking.com', pricePerNight: 379, totalStayWithTax: 379, otaUrl: goodBookingUrl.replace('3686.98', '379.00') },
+                { provider: 'Expedia.com', pricePerNight: 380, totalStayWithTax: 380, otaUrl: goodExpediaUrl.replace('3690.00', '380.00') },
+            ],
+        },
+        dateContext: {
+            checkInDate: '2026-12-31',
+            checkOutDate: '2027-01-01',
+            adults: 2,
+            requireRateLinkDates: true,
+            displayedCheckIn: 'Thu, Dec 31',
+            displayedCheckOut: 'Fri, Jan 1',
+            displayedAdults: '2',
+        },
+    });
+    assert.equal(mixedChecked.valid, true);
+    assert.equal(mixedChecked.otaRates.length, 4); // Clicktrip & undated Official kept and clearly flagged
+    assert.equal(mixedChecked.providerCount, 2); // Only dateChecked=true rows counted!
+    assert.equal(mixedChecked.lowCoverage, true); // 2 < 3 even though 4 total rows!
+    assert.equal(mixedChecked.bestPrice, 379); // Ignores unverified Clicktrip $310!
+    assert.equal(mixedChecked.officialPrice, null); // Ignores undated Official Site $330!
+    assert.equal(mixedChecked.otaRates.find((r) => r.provider === 'Clicktrip.com').dateChecked, false);
+    assert.equal(mixedChecked.otaRates.find((r) => r.provider === 'Clicktrip.com').priceChecked, false);
+    assert.equal(mixedChecked.otaRates.find((r) => r.provider === 'Booking.com').dateChecked, true);
+    assert.equal(mixedChecked.otaRates.find((r) => r.provider === 'Booking.com').priceChecked, true);
+
+    // 3. When >= 3 dateChecked=true providers remain (even if one lacks URL price), lowCoverage is false
     const highCov = mergeExtractionResults({
         mode: 'entity',
         domItems: {
@@ -1009,7 +1044,7 @@ test('Per-row verification drops only failing providers, logs them, computes pro
             otaRates: [
                 { provider: 'Booking.com', pricePerNight: 379, totalStayWithTax: 379, otaUrl: goodBookingUrl.replace('3686.98', '379.00') },
                 { provider: 'Expedia.com', pricePerNight: 380, totalStayWithTax: 380, otaUrl: goodExpediaUrl.replace('3690.00', '380.00') },
-                { provider: 'Clicktrip.com', pricePerNight: 385, totalStayWithTax: 385, otaUrl: 'https://clicktrip.com/hotels/details/abc' },
+                { provider: 'Traveluro', pricePerNight: 385, totalStayWithTax: 385, otaUrl: goodTraveluroUrl },
             ],
         },
         dateContext: {
@@ -1025,8 +1060,10 @@ test('Per-row verification drops only failing providers, logs them, computes pro
     assert.equal(highCov.valid, true);
     assert.equal(highCov.providerCount, 3);
     assert.equal(highCov.lowCoverage, false);
+    assert.equal(highCov.otaRates.find((r) => r.provider === 'Traveluro').dateChecked, true);
+    assert.equal(highCov.otaRates.find((r) => r.provider === 'Traveluro').priceChecked, false);
 
-    // 3. When dated rows all fail and only undated Clicktrip remains under requireRateLinkDates=true, hotel MUST fail
+    // 4. When dated rows all fail and only undated Clicktrip remains under requireRateLinkDates=true, hotel MUST fail
     const undatedOnlyLeft = mergeExtractionResults({
         mode: 'entity',
         domItems: {

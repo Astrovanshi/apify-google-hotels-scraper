@@ -185,6 +185,7 @@ export function prepareDatasetItems({ merged, userData, scrapedAt = new Date().t
             return [];
         }
         const entityId = merged.entityId ?? (isGoogleEntityId(userData.target) ? userData.target : null);
+        const dateCheckedCount = merged.otaRates.filter((r) => r?.dateChecked === true).length;
         return [
             {
                 mode: 'entity',
@@ -198,8 +199,8 @@ export function prepareDatasetItems({ merged, userData, scrapedAt = new Date().t
                 currency: merged.otaRates[0]?.currency ?? userData.currency,
                 bestPrice: merged.bestPrice,
                 officialPrice: merged.officialPrice,
-                providerCount: merged.otaRates.length,
-                lowCoverage: merged.otaRates.length < 3,
+                providerCount: dateCheckedCount,
+                lowCoverage: dateCheckedCount < 3,
                 otaRates: merged.otaRates,
                 sourceUsed: merged.sourceUsed,
                 dateVerified: merged.dateVerified,

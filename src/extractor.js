@@ -859,7 +859,7 @@ export function filterVerifiedOtaRates(otaRates, options = {}) {
         }
 
         // 1. Per-row date verification
-        let rowHasVerifiedDate = false;
+        let dateChecked = false;
         if (rate.otaUrl) {
             const extractedDates = extractDatesFromOtaUrl(rate.otaUrl);
             if (extractedDates.checkInDate || extractedDates.checkOutDate) {
@@ -876,11 +876,12 @@ export function filterVerifiedOtaRates(otaRates, options = {}) {
                     });
                     continue;
                 }
-                rowHasVerifiedDate = true;
+                dateChecked = true;
             }
         }
 
         // 2. Per-row price verification
+        let priceChecked = false;
         if (rate.otaUrl) {
             const displayedTotal = rate.totalStayWithTax ?? (rate.pricePerNight !== null && rate.pricePerNight !== undefined
                 ? Math.round(rate.pricePerNight * stayNights)
@@ -888,7 +889,6 @@ export function filterVerifiedOtaRates(otaRates, options = {}) {
             if (typeof displayedTotal === 'number' && Number.isFinite(displayedTotal) && displayedTotal > 0) {
                 const linkPrice = extractPriceAndTaxFromOtaUrl(rate.otaUrl);
                 if (linkPrice.totalWithTax !== null && (!rate.currency || !linkPrice.currency || rate.currency === linkPrice.currency)) {
-                    priceCheckedCount += 1;
                     const tolerance = Math.max(2, Math.round(displayedTotal * 0.02));
                     if (Math.abs(displayedTotal - linkPrice.totalWithTax) > tolerance) {
                         droppedRates.push({
@@ -900,14 +900,22 @@ export function filterVerifiedOtaRates(otaRates, options = {}) {
                         });
                         continue;
                     }
+                    priceChecked = true;
                 }
             }
         }
 
-        if (rowHasVerifiedDate) {
+        if (dateChecked) {
             dateCheckedCount += 1;
         }
-        verifiedRates.push(rate);
+        if (priceChecked) {
+            priceCheckedCount += 1;
+        }
+        verifiedRates.push({
+            ...rate,
+            dateChecked,
+            priceChecked,
+        });
     }
 
     if (verifiedRates.length === 0) {
@@ -1956,6 +1964,12 @@ function deduplicateOtaRates(rates) {
                 totalStayBeforeTax: existing.totalStayBeforeTax ?? rate.totalStayBeforeTax ?? null,
                 currency: existing.currency ?? rate.currency ?? null,
                 otaUrl: existing.otaUrl ?? rate.otaUrl ?? null,
+                ...(typeof existing.dateChecked === 'boolean' || typeof rate.dateChecked === 'boolean'
+                    ? { dateChecked: Boolean(existing.dateChecked || rate.dateChecked) }
+                    : {}),
+                ...(typeof existing.priceChecked === 'boolean' || typeof rate.priceChecked === 'boolean'
+                    ? { priceChecked: Boolean(existing.priceChecked || rate.priceChecked) }
+                    : {}),
             });
         }
     }
@@ -2297,7 +2311,7 @@ function parseEntityHtmlFixture(html) {
         const provider = match[2].trim();
         const inner = stripHtmlToVisibleText(match[3]);
         const hrefMatch = /href=["']([^"']+)["']/i.exec(attrs) ?? /<a\b[^>]*href=["']([^"']+)["']/i.exec(match[3]);
-        const href = hrefMatch ? hrefMatch[1] : null;
+        const href = hrefMatch ? hrefMatch[1].replace(/&amp;/gi, '&') : null;
         if (href && /^\/aclk\b/i.test(href)) {
             continue;
         }
@@ -2318,7 +2332,7 @@ function parseEntityHtmlFixture(html) {
         const byOfferKey = new Map();
         while ((match = clkRe.exec(html)) !== null) {
             const attrs = match[1];
-            const href = match[2];
+            const href = match[2].replace(/&amp;/gi, '&');
             const body = match[3];
             const textParts = body
                 .replace(/<[^>]+>/g, '\n')
@@ -2467,6 +2481,7 @@ export function extractEntityOtaRates(records, options = {}) {
     });
     const otaRates = rowFilter.verified ? rowFilter.verifiedRates : [];
     const { bestPrice, officialPrice } = computeRateSummaries(otaRates);
+    const dateCheckedCount = otaRates.filter((r) => r.dateChecked === true).length;
     const dateVerified = stayCheck.dateVerified && rowFilter.verified;
     const dateFailureReason = !stayCheck.dateVerified
         ? stayCheck.reason
@@ -2484,15 +2499,17 @@ export function extractEntityOtaRates(records, options = {}) {
         isListPage,
         droppedRates: rowFilter.droppedRates,
         otaRates,
-        providerCount: otaRates.length,
-        lowCoverage: otaRates.length < 3,
+        providerCount: dateCheckedCount,
+        lowCoverage: dateCheckedCount < 3,
         bestPrice,
         officialPrice,
     };
 }
 
 /**
- * @param {Array<{ pricePerNight: number | null, totalStayWithTax: number | null, isOfficial: boolean }>} otaRates
+ * Computes `bestPrice` and `officialPrice` strictly from `dateChecked === true` rows.
+ *
+ * @param {Array<{ pricePerNight: number | null, totalStayWithTax: number | null, isOfficial: boolean, dateChecked?: boolean }>} otaRates
  * @returns {{ bestPrice: number | null, officialPrice: number | null }}
  */
 function computeRateSummaries(otaRates) {
@@ -2500,6 +2517,9 @@ function computeRateSummaries(otaRates) {
     let officialPrice = null;
 
     for (const rate of otaRates) {
+        if (rate.dateChecked !== true) {
+            continue;
+        }
         const val = rate.pricePerNight ?? rate.totalStayWithTax;
         if (typeof val !== 'number' || !Number.isFinite(val)) {
             continue;
@@ -2715,6 +2735,7 @@ export function mergeExtractionResults({
     }
 
     const verifiedRates = rowFilter.verifiedRates;
+    const dateCheckedCount = verifiedRates.filter((r) => r.dateChecked === true).length;
     const { bestPrice, officialPrice } = computeRateSummaries(verifiedRates);
     return {
         valid: true,
@@ -2725,8 +2746,8 @@ export function mergeExtractionResults({
         hotelName,
         entityId,
         otaRates: verifiedRates,
-        providerCount: verifiedRates.length,
-        lowCoverage: verifiedRates.length < 3,
+        providerCount: dateCheckedCount,
+        lowCoverage: dateCheckedCount < 3,
         bestPrice,
         officialPrice,
         droppedRates: combinedDropped,

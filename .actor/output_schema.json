@@ -1,0 +1,25 @@
+{
+  "actorOutputSchemaVersion": 1,
+  "title": "Google Hotels OTA Rates Output",
+  "description": "Verified hotel OTA rate-parity items in the default dataset and run diagnostics in RUN_INFO.",
+  "properties": {
+    "results": {
+      "type": "string",
+      "title": "Hotel OTA Rates (Table View)",
+      "description": "Verified hotel rate-parity records in the default dataset.",
+      "template": "{{links.apiDefaultDatasetUrl}}/items?view=overview"
+    },
+    "datasetItems": {
+      "type": "string",
+      "title": "Dataset Items (JSON)",
+      "description": "All verified hotel rate-parity items stored in the default dataset.",
+      "template": "{{links.apiDefaultDatasetUrl}}/items"
+    },
+    "runInfo": {
+      "type": "string",
+      "title": "Run Diagnostics (RUN_INFO)",
+      "description": "Execution summary, proxy tier telemetry, dropped provider logs, and failure artifact keys.",
+      "template": "{{links.apiDefaultKeyValueStoreUrl}}/records/RUN_INFO"
+    }
+  }
+}

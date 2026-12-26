@@ -1,0 +1,135 @@
+{
+  "actorSpecification": 1,
+  "title": "Google Hotels OTA Rates Dataset",
+  "description": "Verified Google Hotels entity rate-parity records with per-night and stay totals.",
+  "fields": {
+    "type": "object",
+    "additionalProperties": true,
+    "properties": {
+      "mode": {
+        "type": "string",
+        "description": "Extraction mode (entity)."
+      },
+      "target": {
+        "type": "string",
+        "description": "Input hotel entity ID or hotel name."
+      },
+      "hotelName": {
+        "type": "string",
+        "description": "Extracted Google Hotels property name."
+      },
+      "entityId": {
+        "type": ["string", "null"],
+        "description": "Google Hotels Ch... entity identifier when available."
+      },
+      "url": {
+        "type": ["string", "null"],
+        "description": "Initial target URL."
+      },
+      "checkInDate": {
+        "type": "string",
+        "description": "Requested ISO check-in date (YYYY-MM-DD)."
+      },
+      "checkOutDate": {
+        "type": "string",
+        "description": "Requested ISO check-out date (YYYY-MM-DD)."
+      },
+      "adults": {
+        "type": "integer",
+        "description": "Requested number of adult guests."
+      },
+      "currency": {
+        "type": "string",
+        "description": "3-letter ISO currency code."
+      },
+      "bestPrice": {
+        "type": ["number", "null"],
+        "description": "Lowest pricePerNight among dateChecked=true OTA offers."
+      },
+      "officialPrice": {
+        "type": ["number", "null"],
+        "description": "Official Site pricePerNight among dateChecked=true OTA offers, or null when unavailable."
+      },
+      "providerCount": {
+        "type": "integer",
+        "description": "Count of OTA offers whose otaUrl carried verified stay dates (dateChecked=true)."
+      },
+      "lowCoverage": {
+        "type": "boolean",
+        "description": "True when providerCount < 3."
+      },
+      "otaRates": {
+        "type": "array",
+        "description": "Verified OTA rate offers; rows without parseable otaUrl dates or prices remain flagged with dateChecked/priceChecked booleans.",
+        "items": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "provider": { "type": "string" },
+            "pricePerNight": { "type": ["number", "null"] },
+            "totalStayWithTax": { "type": ["number", "null"] },
+            "totalStayBeforeTax": { "type": ["number", "null"] },
+            "currency": { "type": ["string", "null"] },
+            "isOfficial": { "type": "boolean" },
+            "otaUrl": { "type": ["string", "null"] },
+            "dateChecked": { "type": "boolean" },
+            "priceChecked": { "type": "boolean" }
+          }
+        }
+      },
+      "sourceUsed": {
+        "type": "string",
+        "description": "Extraction source (dom, rpc, hybrid)."
+      },
+      "dateVerified": {
+        "type": "boolean",
+        "description": "True when stay controls and at least one OTA link date verified."
+      },
+      "proxyFallback": {
+        "type": "boolean",
+        "description": "True when the item required a RESIDENTIAL proxy pass."
+      },
+      "proxyTierReason": {
+        "type": ["string", "null"],
+        "description": "Proxy routing reason."
+      },
+      "scrapedAt": {
+        "type": "string",
+        "description": "ISO timestamp when the item was scraped."
+      }
+    }
+  },
+  "views": {
+    "overview": {
+      "title": "Overview",
+      "description": "Hotel rate summary with verified provider counts and coverage flags.",
+      "transformation": {
+        "fields": [
+          "hotelName",
+          "checkInDate",
+          "checkOutDate",
+          "currency",
+          "bestPrice",
+          "officialPrice",
+          "providerCount",
+          "lowCoverage",
+          "dateVerified"
+        ]
+      },
+      "display": {
+        "component": "table",
+        "properties": {
+          "hotelName": { "label": "Hotel", "format": "text" },
+          "checkInDate": { "label": "Check-in", "format": "date" },
+          "checkOutDate": { "label": "Check-out", "format": "date" },
+          "currency": { "label": "Currency", "format": "text" },
+          "bestPrice": { "label": "Best Price", "format": "number" },
+          "officialPrice": { "label": "Official Price", "format": "number" },
+          "providerCount": { "label": "Verified Providers", "format": "number" },
+          "lowCoverage": { "label": "Low Coverage", "format": "boolean" },
+          "dateVerified": { "label": "Date Verified", "format": "boolean" }
+        }
+      }
+    }
+  }
+}
