@@ -9,8 +9,7 @@
       "description": "Google Hotels entity IDs starting with 'Ch...' or exact hotel names for OTA rate-parity extraction.",
       "editor": "stringList",
       "prefill": [
-        "Hilton Garden Inn Queens/JFK Airport",
-        "ChUIneeg3YDGqvthGgkvbS8wNDJ5N2oQAQ"
+        "Hilton Garden Inn Queens/JFK Airport"
       ],
       "minItems": 1,
       "default": []
@@ -18,14 +17,14 @@
     "checkInDate": {
       "title": "Check-in Date (YYYY-MM-DD)",
       "type": "string",
-      "description": "ISO-8601 check-in date (YYYY-MM-DD).",
+      "description": "Optional ISO-8601 check-in date (YYYY-MM-DD). Defaults to today + 30 days when both checkInDate and checkOutDate are omitted.",
       "editor": "textfield",
       "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
     },
     "checkOutDate": {
       "title": "Check-out Date (YYYY-MM-DD)",
       "type": "string",
-      "description": "ISO-8601 check-out date (YYYY-MM-DD), strictly after checkInDate.",
+      "description": "Optional ISO-8601 check-out date (YYYY-MM-DD), strictly after checkInDate. Defaults to checkInDate + 1 day when both dates are omitted.",
       "editor": "textfield",
       "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
     },
@@ -70,8 +69,6 @@
     }
   },
   "required": [
-    "entities",
-    "checkInDate",
-    "checkOutDate"
+    "entities"
   ]
 }

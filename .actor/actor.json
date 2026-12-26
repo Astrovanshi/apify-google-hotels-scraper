@@ -1,7 +1,7 @@
 {
   "actorSpecification": 1,
   "name": "google-hotels-scraper",
-  "title": "Google Hotels Scraper (OTA Rates)",
+  "title": "Google Hotels OTA Rate Checker",
   "description": "Extract live Google Hotels OTA rate-parity offers (Booking, Expedia, Official Site) for specific hotel entity IDs or exact hotel names with stay-date verification.",
   "version": "0.1",
   "meta": {

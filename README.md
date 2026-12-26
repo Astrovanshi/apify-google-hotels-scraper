@@ -1,4 +1,4 @@
-# Google Hotels Scraper (OTA Rates)
+# Google Hotels OTA Rate Checker
 
 Extract live, stay-date-verified OTA rate-parity offers (Booking.com, Expedia, Hotels.com, Official Site, and more) for specific Google Hotels properties using either Google Hotels entity IDs (`Ch...`) or exact hotel names.
 
@@ -14,8 +14,8 @@ Extract live, stay-date-verified OTA rate-parity offers (Booking.com, Expedia, H
 | Field | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `entities` | `string[]` | Yes | — | Google Hotels entity IDs starting with `Ch...` (e.g. `ChUIneeg3YDGqvthGgkvbS8wNDJ5N2oQAQ`) or exact hotel names (e.g. `Hilton Garden Inn Queens/JFK Airport`). Ambiguous brand terms that open a results list instead of a hotel detail page are rejected. |
-| `checkInDate` | `string` | Yes | — | ISO-8601 check-in date (`YYYY-MM-DD`). |
-| `checkOutDate` | `string` | Yes | — | ISO-8601 check-out date (`YYYY-MM-DD`), strictly after `checkInDate`. |
+| `checkInDate` | `string` | No | Today + 30 days | Optional ISO-8601 check-in date (`YYYY-MM-DD`). Both `checkInDate` and `checkOutDate` default when omitted; providing only one date is rejected. |
+| `checkOutDate` | `string` | No | `checkInDate` + 1 day | Optional ISO-8601 check-out date (`YYYY-MM-DD`), strictly after `checkInDate`. |
 | `adults` | `integer` | No | `2` | Number of adult guests (`>= 1`). |
 | `currency` | `string` | No | `"USD"` | 3-letter ISO-4217 currency code (`USD`, `EUR`, `GBP`, etc.). |
 | `proxyCountry` | `string` | No | `"US"` | 2-letter ISO-3166-1 alpha-2 country code. |
@@ -27,15 +27,8 @@ Extract live, stay-date-verified OTA rate-parity offers (Booking.com, Expedia, H
 ```json
 {
   "entities": [
-    "Hilton Garden Inn Queens/JFK Airport",
-    "ChUIneeg3YDGqvthGgkvbS8wNDJ5N2oQAQ"
-  ],
-  "checkInDate": "2026-12-31",
-  "checkOutDate": "2027-01-01",
-  "adults": 2,
-  "currency": "USD",
-  "proxyCountry": "US",
-  "enableResidentialFallback": true
+    "Hilton Garden Inn Queens/JFK Airport"
+  ]
 }
 ```
 

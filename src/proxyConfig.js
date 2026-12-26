@@ -58,14 +58,53 @@ export function validateDateString(value, fieldName = 'date') {
     return { dateStr: value, utcMs: utcDate.getTime() };
 }
 
+function isMissingDateInput(value) {
+    return value === undefined || value === null || (typeof value === 'string' && value.trim() === '');
+}
+
 /**
  * Validates checkInDate and checkOutDate and ensures checkOutDate > checkInDate.
+ * If both are omitted/empty, defaults to check-in = today + 30 days and check-out = check-in + 1 day.
+ * Rejects if only one of the two dates is provided.
  *
  * @param {unknown} checkInDate
  * @param {unknown} checkOutDate
+ * @param {{ nowMs?: number }} [options]
  * @returns {{ checkInDate: string, checkOutDate: string, nights: number }}
  */
-export function validateDateRange(checkInDate, checkOutDate) {
+export function validateDateRange(checkInDate, checkOutDate, options = {}) {
+    const missingIn = isMissingDateInput(checkInDate);
+    const missingOut = isMissingDateInput(checkOutDate);
+
+    if (missingIn && missingOut) {
+        const baseMs = typeof options.nowMs === 'number' && Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+        const now = new Date(baseMs);
+        const todayUtcMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+        const checkInUtcMs = todayUtcMs + 30 * MS_PER_DAY;
+        const checkOutUtcMs = checkInUtcMs + MS_PER_DAY;
+        return {
+            checkInDate: new Date(checkInUtcMs).toISOString().slice(0, 10),
+            checkOutDate: new Date(checkOutUtcMs).toISOString().slice(0, 10),
+            nights: 1,
+        };
+    }
+
+    if (!missingIn && missingOut) {
+        validateDateString(checkInDate, 'checkInDate');
+        throw new InputValidationError(
+            'checkOutDate is required when checkInDate is provided.',
+            'checkOutDate',
+        );
+    }
+
+    if (missingIn && !missingOut) {
+        validateDateString(checkOutDate, 'checkOutDate');
+        throw new InputValidationError(
+            'checkInDate is required when checkOutDate is provided.',
+            'checkInDate',
+        );
+    }
+
     const checkIn = validateDateString(checkInDate, 'checkInDate');
     const checkOut = validateDateString(checkOutDate, 'checkOutDate');
 
@@ -177,8 +216,8 @@ export function validateInput(input, options = {}) {
         throw new InputValidationError('Input must be a JSON object.');
     }
 
-    const { requireTargets = false } = options;
-    const { checkInDate, checkOutDate, nights } = validateDateRange(input.checkInDate, input.checkOutDate);
+    const { requireTargets = false, nowMs } = options;
+    const { checkInDate, checkOutDate, nights } = validateDateRange(input.checkInDate, input.checkOutDate, { nowMs });
 
     const adults = input.adults === undefined ? 2 : validateAdults(input.adults);
     const currency = input.currency === undefined ? 'USD' : validateCurrency(input.currency);

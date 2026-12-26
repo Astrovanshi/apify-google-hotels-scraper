@@ -45,6 +45,35 @@ test('validateDateRange enforces checkOutDate > checkInDate and computes nights'
         () => validateDateRange('2026-07-10', '2026-07-09'),
         (err) => err instanceof InputValidationError && err.field === 'checkOutDate',
     );
+
+    // Optional dates: both missing -> today + 30 days and +1 day; only one given -> rejected
+    const defaultRange = validateDateRange(undefined, undefined, { nowMs: Date.UTC(2026, 11, 26, 15, 30) });
+    assert.deepEqual(defaultRange, {
+        checkInDate: '2027-01-25',
+        checkOutDate: '2027-01-26',
+        nights: 1,
+    });
+    assert.deepEqual(validateDateRange('', '', { nowMs: Date.UTC(2026, 11, 1, 0, 0) }), {
+        checkInDate: '2026-12-31',
+        checkOutDate: '2027-01-01',
+        nights: 1,
+    });
+    assert.throws(
+        () => validateDateRange('2027-02-10', undefined),
+        (err) => err instanceof InputValidationError && err.field === 'checkOutDate',
+    );
+    assert.throws(
+        () => validateDateRange(undefined, '2027-02-14'),
+        (err) => err instanceof InputValidationError && err.field === 'checkInDate',
+    );
+    assert.throws(
+        () => validateDateRange('2027-02-10', ''),
+        (err) => err instanceof InputValidationError && err.field === 'checkOutDate',
+    );
+    assert.throws(
+        () => validateDateRange('', '2027-02-14'),
+        (err) => err instanceof InputValidationError && err.field === 'checkInDate',
+    );
 });
 
 test('validateAdults enforces integer >= 1', () => {
@@ -91,6 +120,23 @@ test('validateInput normalizes valid defaults and rejects disabled search querie
     assert.throws(
         () => validateInput({ queries: ['New York hotels'], checkInDate: '2026-08-10', checkOutDate: '2026-08-15' }),
         (err) => err instanceof InputValidationError && err.field === 'queries' && /disabled/i.test(err.message),
+    );
+
+    const defaulted = validateInput(
+        { entities: ['Hilton Garden Inn Queens/JFK Airport'] },
+        { requireTargets: true, nowMs: Date.UTC(2026, 11, 26) },
+    );
+    assert.equal(defaulted.checkInDate, '2027-01-25');
+    assert.equal(defaulted.checkOutDate, '2027-01-26');
+    assert.equal(defaulted.nights, 1);
+
+    assert.throws(
+        () => validateInput({ entities: ['Hilton Garden Inn Queens/JFK Airport'], checkInDate: '2027-02-10' }),
+        (err) => err instanceof InputValidationError && err.field === 'checkOutDate',
+    );
+    assert.throws(
+        () => validateInput({ entities: ['Hilton Garden Inn Queens/JFK Airport'], checkOutDate: '2027-02-14' }),
+        (err) => err instanceof InputValidationError && err.field === 'checkInDate',
     );
 });
 
