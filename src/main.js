@@ -556,16 +556,44 @@ async function syncGoogleHotelsUi(page, userData, log) {
 async function collectDomSnapshot(page, mode) {
     return page.evaluate((targetMode) => {
         const cleanText = (el) => (el?.innerText || el?.textContent || '').replace(/\s+/g, ' ').trim();
+        const isVisible = (el) => Boolean(el && (el.offsetWidth > 0 || el.offsetHeight > 0 || el.getClientRects().length > 0));
+        const queryPrioritized = (selectors) => {
+            for (const sel of selectors) {
+                const matches = [...document.querySelectorAll(sel)];
+                const visible = matches.find(isVisible);
+                if (visible) {
+                    return visible;
+                }
+                if (matches[0]) {
+                    return matches[0];
+                }
+            }
+            return null;
+        };
 
-        const checkInInput = document.querySelector(
-            'input[aria-label="Check-in"], input[aria-label*="Check-in" i], [role="button"][aria-label*="Check-in" i], [data-checkin]',
-        );
-        const checkOutInput = document.querySelector(
-            'input[aria-label="Check-out"], input[aria-label*="Check-out" i], [role="button"][aria-label*="Check-out" i], [data-checkout]',
-        );
-        const guestsControl = document.querySelector(
-            '[role="button"][aria-label*="Number of travelers" i], [data-adults], [aria-label*="guest" i], [aria-label*="adult" i]',
-        );
+        const checkInInput = queryPrioritized([
+            'input[aria-label="Check-in"]',
+            'input[aria-label*="Check-in" i]',
+            'input[placeholder*="Check-in" i]',
+            '[role="button"][aria-label*="Check-in" i]',
+            '[data-checkin]',
+        ]);
+        const checkOutInput = queryPrioritized([
+            'input[aria-label="Check-out"]',
+            'input[aria-label*="Check-out" i]',
+            'input[placeholder*="Check-out" i]',
+            '[role="button"][aria-label*="Check-out" i]',
+            '[data-checkout]',
+        ]);
+        const guestsControl = queryPrioritized([
+            '[role="button"][aria-label*="Number of travelers" i]',
+            '[aria-label*="Number of travelers" i]',
+            '[data-adults]',
+            'button[aria-label*="adult" i]',
+            '[role="button"][aria-label*="adult" i]',
+            'button[aria-label*="guest" i]',
+            '[role="button"][aria-label*="guest" i]',
+        ]);
 
         const pageContext = {
             displayedCheckIn: checkInInput?.getAttribute('data-checkin')

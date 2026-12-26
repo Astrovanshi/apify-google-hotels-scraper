@@ -515,7 +515,7 @@ export function extractDatesFromOtaUrl(otaUrl) {
             ? 'dmy'
             : undefined;
 
-        for (const key of ['check_in', 'checkIn', 'checkin', 'check-in', 'checkin-date', 'checkin_at', 'checkInDate', 'startDate', 'ci', 'CI', 'begin', 'arrival']) {
+        for (const key of ['check_in', 'checkIn', 'checkin', 'check-in', 'checkin-date', 'checkin_at', 'checkInDate', 'startDate', 'arrivee', 'from', 'ci', 'CI', 'begin', 'arrival']) {
             const val = sp.get(key);
             const dt = val ? parseUrlDateParam(val, dmyHost) : null;
             if (dt) {
@@ -534,7 +534,7 @@ export function extractDatesFromOtaUrl(otaUrl) {
             checkInDate = parseUrlDateParam(sp.get('checkinDate'), 'dmy');
         }
 
-        for (const key of ['check_out', 'checkOut', 'checkout', 'check-out', 'checkout-date', 'checkout_at', 'checkOutDate', 'endDate', 'co', 'CO', 'end']) {
+        for (const key of ['check_out', 'checkOut', 'checkout', 'check-out', 'checkout-date', 'checkout_at', 'checkOutDate', 'endDate', 'depart', 'to', 'co', 'CO', 'end']) {
             const val = sp.get(key);
             const dt = val ? parseUrlDateParam(val, dmyHost) : null;
             if (dt) {
@@ -579,6 +579,12 @@ export function extractDatesFromOtaUrl(otaUrl) {
         }
         if (!checkOutDate && sp.get('checkOutYear') && sp.get('checkOutMonth') && sp.get('checkOutDay')) {
             checkOutDate = toValidIsoDate(Number(sp.get('checkOutYear')), Number(sp.get('checkOutMonth')), Number(sp.get('checkOutDay')));
+        }
+        if (!checkInDate && sp.get('checkin_year') && sp.get('checkin_month') && sp.get('checkin_day')) {
+            checkInDate = toValidIsoDate(Number(sp.get('checkin_year')), Number(sp.get('checkin_month')), Number(sp.get('checkin_day')));
+        }
+        if (!checkOutDate && sp.get('checkout_year') && sp.get('checkout_month') && sp.get('checkout_day')) {
+            checkOutDate = toValidIsoDate(Number(sp.get('checkout_year')), Number(sp.get('checkout_month')), Number(sp.get('checkout_day')));
         }
         if (!checkInDate && sp.get('yearIn') && sp.get('monthIn') && sp.get('dayIn')) {
             checkInDate = toValidIsoDate(Number(sp.get('yearIn')), Number(sp.get('monthIn')), Number(sp.get('dayIn')));
@@ -2725,6 +2731,8 @@ export function mergeExtractionResults({
                 expectedCheckOut: dateContext?.checkOutDate ?? null,
                 decodedCheckIn: dateContext?.displayedCheckIn ?? null,
                 decodedCheckOut: dateContext?.displayedCheckOut ?? null,
+                expectedAdults: dateContext?.adults ?? null,
+                decodedAdults: dateContext?.displayedAdults ?? null,
             }];
         return {
             valid: false,

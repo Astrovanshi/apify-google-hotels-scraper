@@ -1099,6 +1099,9 @@ test('extractDatesFromOtaUrl reads partner formats seen in cloud run', () => {
         'https://besthoteldealsglobal.com/property/1?startDate=10-02-2027&endDate=14-02-2027',
         'https://www.businesshotels.com/gha_landing.php?checkin-date=2027-02-10&checkout-date=2027-02-14',
         'https://closesthotel.com/googleRedirMainSearch.php?checkInYear=2027&checkInMonth=02&checkInDay=10&checkOutYear=2027&checkOutMonth=02&checkOutDay=14',
+        'https://www.travelmyth.com/entertravelmyth?checkin_day=10&checkin_month=02&checkin_year=2027&checkout_day=14&checkout_month=02&checkout_year=2027',
+        'https://www.prestigia.com/en/produit.php?arrivee=2027-02-10&depart=2027-02-14',
+        'https://www.hostelworld.com/pwa/hosteldetails.php/331436?from=2027-02-10&to=2027-02-14',
     ]) {
         assert.deepStrictEqual(extractDatesFromOtaUrl(wrap(u)), expected, u);
     }
