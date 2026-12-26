@@ -880,4 +880,37 @@ test('pricePerNight, totalStayWithTax, totalStayBeforeTax (1 and 4 nights), nest
         }], { nights: 1 }).verified,
         true,
     );
+
+    // 5. US before-tax + with-tax label pairing (The Plaza $3,210 / $3,687 and Evendo $369 / $423)
+    const usPlazaEntity = extractEntityOtaRates(
+        {
+            hotelName: 'The Plaza',
+            entityId: 'ChUIneeg3YDGqvthGgkvbS8wNDJ5N2oQAQ',
+            pageContext: { displayedCheckIn: 'Thu, Dec 31', displayedCheckOut: 'Fri, Jan 1', displayedAdults: '2' },
+            otaRates: [
+                {
+                    provider: 'Booking.com',
+                    labelTexts: ['Nightly price', 'Nightly price with taxes + fees', 'Stay total', 'Stay total with taxes + fees'],
+                    priceTexts: ['$3,210', '$3,687', '$3,210', '$3,687'],
+                    otaUrl: '/travel/lodging/clk?pcurl=https%3A%2F%2Fwww.booking.com%2F%3Fcheckin%3D2026-12-31%26checkout%3D2027-01-01%26selected_currency%3DUSD%26ext_price_total%3D3686.98%26ext_price_tax%3D476.98',
+                },
+                {
+                    provider: 'Evendo',
+                    labelTexts: ['Nightly price', 'Nightly price with taxes + fees', 'Stay total', 'Stay total with taxes + fees'],
+                    priceTexts: ['$369', '$423', '$369', '$423'],
+                    otaUrl: '/travel/lodging/clk?pcurl=https%3A%2F%2Fevendo.com%2Fstays%2Fpod-51%3Fcheck_in%3D2026-12-31%26check_out%3D2027-01-01%26currency%3DUSD%26pdtotal%3D423.04%26pdtax%3D54.04',
+                },
+            ],
+        },
+        { checkInDate: '2026-12-31', checkOutDate: '2027-01-01', adults: 2, currency: 'USD', requireRateLinkDates: true },
+    );
+    assert.equal(usPlazaEntity.dateVerified, true);
+    assert.equal(usPlazaEntity.otaRates[0].provider, 'Evendo');
+    assert.equal(usPlazaEntity.otaRates[0].pricePerNight, 423);
+    assert.equal(usPlazaEntity.otaRates[0].totalStayWithTax, 423);
+    assert.equal(usPlazaEntity.otaRates[0].totalStayBeforeTax, 369);
+    assert.equal(usPlazaEntity.otaRates[1].provider, 'Booking.com');
+    assert.equal(usPlazaEntity.otaRates[1].pricePerNight, 3687);
+    assert.equal(usPlazaEntity.otaRates[1].totalStayWithTax, 3687);
+    assert.equal(usPlazaEntity.otaRates[1].totalStayBeforeTax, 3210);
 });

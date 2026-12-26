@@ -241,7 +241,7 @@ async function syncGoogleHotelsUi(page, userData, log) {
                     const resetDisabled = await resetBtn.isDisabled?.().catch(() => false);
                     if (!resetDisabled) {
                         await resetBtn.click({ timeout: 3000, noWaitAfter: true }).catch(() => {});
-                        await page.waitForTimeout?.(300);
+                        await page.waitForTimeout?.(500);
                     }
                 }
             }
@@ -720,7 +720,11 @@ async function collectDomSnapshot(page, mode) {
                 continue;
             }
 
-            const labelTexts = [...node.querySelectorAll('.V5vyfc span')].map(cleanText).filter(Boolean);
+            const priceLabelGroup = node.querySelector('.V5vyfc[data-click-type^="271"], .V5vyfc.hfbLlc')
+                || [...node.querySelectorAll('.V5vyfc')].find((el) => /\b(?:nightly|per night|stay total)\b/i.test(el.textContent || ''));
+            const labelTexts = priceLabelGroup
+                ? [...priceLabelGroup.querySelectorAll('span')].map(cleanText).filter(Boolean)
+                : [];
             const priceTexts = [...node.querySelectorAll('.QoBrxc span')].map(cleanText).filter(Boolean);
             const priceSourceText = leafTexts.length > 0 ? leafTexts.join(' ') : rowText;
             const allPrices = [...priceSourceText.matchAll(/(?:US\$|CA\$|AU\$|C\$|A\$|[$€£₹¥])\s*\d[\d,.]*(?:\s*(?:Cr|L|K))?\b/gi)].map((m) => m[0]);
@@ -748,7 +752,7 @@ async function collectDomSnapshot(page, mode) {
         }
 
         const otaRates = [...byOfferKey.values()];
-        const isListPage = otaRates.length === 0 && (searchCandidates.length > 0 || sawResultsHeading);
+        const isListPage = otaRates.length === 0 && !hotelName && !detailAnchorHref && !entityId && (searchCandidates.length > 0 || sawResultsHeading);
 
         return {
             url: window.location.href,
@@ -814,6 +818,7 @@ export async function runActor(deps = {}) {
 
             const crawler = new PlaywrightCrawler({
                 proxyConfiguration,
+                maxConcurrency: 1,
                 maxRequestRetries: 1,
                 navigationTimeoutSecs: 45,
                 requestHandlerTimeoutSecs: 90,

@@ -1099,8 +1099,9 @@ function normalizeOtaRateObject(raw, fallbackCurrency = null, nights = 1) {
                 continue;
             }
             detectedCurr = detectedCurr ?? parsedP.currency;
-            const isWithTax = /\bwith\s+tax|\btaxes?\s*\+\s*fees|\bincl/i.test(lbl) || /\btotal\s+per\s+night\b/i.test(lbl);
-            const isStayTotal = /\bstay\s+total\b/i.test(lbl);
+            const isBeforeTax = /\bbefore\s+tax|\bexcl/i.test(lbl);
+            const isWithTax = !isBeforeTax && (/\bwith\s+tax|\btaxes?\s*(?:\+|&|and)\s*fees|\bincl/i.test(lbl) || /\btotal\s+per\s+night\b/i.test(lbl));
+            const isStayTotal = /\bstay\s+total\b|\btotal\s+for\s+\d+\s+nights?\b/i.test(lbl);
             const isNightly = /\bnightly\b|\bper\s+night\b/i.test(lbl);
 
             if (isStayTotal) {
