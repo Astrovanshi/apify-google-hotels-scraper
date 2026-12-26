@@ -826,6 +826,126 @@ export function verifyRateLinkPrices(otaRates, options = {}) {
 }
 
 /**
+ * Verifies each OTA rate row individually against embedded partner link dates and prices.
+ * Any individual provider row failing date or price verification is dropped and returned in
+ * `droppedRates` so the hotel only fails if zero verified rows remain (or zero dated rows when required).
+ *
+ * @param {Array<Record<string, any>>} otaRates
+ * @param {{
+ *   checkInDate?: string,
+ *   checkOutDate?: string,
+ *   nights?: number,
+ *   requireRateLinkDates?: boolean,
+ * }} [options]
+ */
+export function filterVerifiedOtaRates(otaRates, options = {}) {
+    const {
+        checkInDate,
+        checkOutDate,
+        nights = 1,
+        requireRateLinkDates = false,
+    } = options;
+    const stayNights = Number.isInteger(nights) && nights >= 1 ? nights : 1;
+    const list = Array.isArray(otaRates) ? otaRates : [];
+
+    const verifiedRates = [];
+    const droppedRates = [];
+    let dateCheckedCount = 0;
+    let priceCheckedCount = 0;
+
+    for (const rate of list) {
+        if (!rate || typeof rate !== 'object') {
+            continue;
+        }
+
+        // 1. Per-row date verification
+        let rowHasVerifiedDate = false;
+        if (rate.otaUrl) {
+            const extractedDates = extractDatesFromOtaUrl(rate.otaUrl);
+            if (extractedDates.checkInDate || extractedDates.checkOutDate) {
+                const inOk = !checkInDate || extractedDates.checkInDate === checkInDate;
+                const outOk = !checkOutDate || !extractedDates.checkOutDate || extractedDates.checkOutDate === checkOutDate;
+                if (!inOk || !outOk) {
+                    droppedRates.push({
+                        provider: rate.provider ?? 'unknown',
+                        reason: 'rate_link_date_mismatch',
+                        expectedCheckIn: checkInDate ?? null,
+                        expectedCheckOut: checkOutDate ?? null,
+                        decodedCheckIn: extractedDates.checkInDate ?? null,
+                        decodedCheckOut: extractedDates.checkOutDate ?? null,
+                    });
+                    continue;
+                }
+                rowHasVerifiedDate = true;
+            }
+        }
+
+        // 2. Per-row price verification
+        if (rate.otaUrl) {
+            const displayedTotal = rate.totalStayWithTax ?? (rate.pricePerNight !== null && rate.pricePerNight !== undefined
+                ? Math.round(rate.pricePerNight * stayNights)
+                : null);
+            if (typeof displayedTotal === 'number' && Number.isFinite(displayedTotal) && displayedTotal > 0) {
+                const linkPrice = extractPriceAndTaxFromOtaUrl(rate.otaUrl);
+                if (linkPrice.totalWithTax !== null && (!rate.currency || !linkPrice.currency || rate.currency === linkPrice.currency)) {
+                    priceCheckedCount += 1;
+                    const tolerance = Math.max(2, Math.round(displayedTotal * 0.02));
+                    if (Math.abs(displayedTotal - linkPrice.totalWithTax) > tolerance) {
+                        droppedRates.push({
+                            provider: rate.provider ?? 'unknown',
+                            reason: 'rate_link_price_mismatch',
+                            expectedPrice: displayedTotal,
+                            decodedPrice: linkPrice.totalWithTax,
+                            currency: rate.currency ?? linkPrice.currency ?? null,
+                        });
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if (rowHasVerifiedDate) {
+            dateCheckedCount += 1;
+        }
+        verifiedRates.push(rate);
+    }
+
+    if (verifiedRates.length === 0) {
+        const failReason = droppedRates[0]?.reason
+            ?? (requireRateLinkDates ? 'missing_rate_link_dates' : 'empty_extraction');
+        return {
+            verified: false,
+            reason: failReason,
+            verifiedRates: [],
+            droppedRates,
+            dateCheckedCount,
+            priceCheckedCount,
+        };
+    }
+
+    if (requireRateLinkDates && dateCheckedCount === 0) {
+        const hadDateMismatch = droppedRates.some((d) => d.reason === 'rate_link_date_mismatch');
+        return {
+            verified: false,
+            reason: hadDateMismatch ? 'rate_link_date_mismatch' : 'missing_rate_link_dates',
+            verifiedRates: [],
+            droppedRates,
+            dateCheckedCount,
+            priceCheckedCount,
+        };
+    }
+
+    return {
+        verified: true,
+        reason: null,
+        verifiedRates,
+        droppedRates,
+        dateCheckedCount,
+        priceCheckedCount,
+    };
+}
+
+/**
  * Verifies that dates embedded in extracted OTA rate links match the requested stay dates.
  *
  * @param {Array<{ provider?: string, otaUrl?: string | null }>} otaRates
@@ -2337,31 +2457,35 @@ export function extractEntityOtaRates(records, options = {}) {
         .map((item) => normalizeOtaRateObject(item, fallbackCurrency, stayNights))
         .filter(Boolean);
 
-    const otaRates = deduplicateOtaRates(normalizedRates);
-    const { bestPrice, officialPrice } = computeRateSummaries(otaRates);
+    const dedupedRates = deduplicateOtaRates(normalizedRates);
     const stayCheck = verifyStayContext({ checkInDate, checkOutDate, adults }, wrapperContext);
-    const rateLinkStats = verifyRateLinkDates(otaRates, checkInDate, checkOutDate, { requireRateLinkDates });
-    const rateLinkPriceStats = verifyRateLinkPrices(otaRates, { nights: stayNights });
-    const dateVerified = stayCheck.dateVerified && rateLinkStats.verified && rateLinkPriceStats.verified;
+    const rowFilter = filterVerifiedOtaRates(dedupedRates, {
+        checkInDate,
+        checkOutDate,
+        nights: stayNights,
+        requireRateLinkDates,
+    });
+    const otaRates = rowFilter.verified ? rowFilter.verifiedRates : [];
+    const { bestPrice, officialPrice } = computeRateSummaries(otaRates);
+    const dateVerified = stayCheck.dateVerified && rowFilter.verified;
     const dateFailureReason = !stayCheck.dateVerified
         ? stayCheck.reason
-        : (!rateLinkStats.verified
-            ? rateLinkStats.reason
-            : (!rateLinkPriceStats.verified ? rateLinkPriceStats.reason : null));
+        : (!rowFilter.verified ? rowFilter.reason : null);
 
     const isListPage = explicitListPage
-        || (otaRates.length === 0 && (explicitDetailFalse || sawResultsHeading || searchCardsCount > 0));
+        || (dedupedRates.length === 0 && (explicitDetailFalse || sawResultsHeading || searchCardsCount > 0));
 
     return {
         hotelName,
         entityId,
-        currency: otaRates[0]?.currency ?? fallbackCurrency,
+        currency: otaRates[0]?.currency ?? dedupedRates[0]?.currency ?? fallbackCurrency,
         dateVerified,
         dateFailureReason,
         isListPage,
-        rateLinkStats,
-        rateLinkPriceStats,
+        droppedRates: rowFilter.droppedRates,
         otaRates,
+        providerCount: otaRates.length,
+        lowCoverage: otaRates.length < 3,
         bestPrice,
         officialPrice,
     };
@@ -2501,38 +2625,67 @@ export function mergeExtractionResults({
     const entityId = domEntityId ?? rpcEntityId ?? null;
 
     const isDomListPage = Boolean(domItems && !Array.isArray(domItems) && domItems.isListPage === true);
+    const domDropped = (domItems && !Array.isArray(domItems) && Array.isArray(domItems.droppedRates))
+        ? domItems.droppedRates
+        : [];
+    const domFailReason = (domItems && !Array.isArray(domItems) && typeof domItems.dateFailureReason === 'string')
+        ? domItems.dateFailureReason
+        : null;
+    const formatMismatch = (d) => {
+        if (d.expectedPrice !== undefined || d.decodedPrice !== undefined) {
+            return {
+                name: d.provider,
+                expectedPrice: d.expectedPrice ?? null,
+                decodedPrice: d.decodedPrice ?? null,
+                currency: d.currency ?? null,
+            };
+        }
+        return {
+            name: d.provider,
+            expectedCheckIn: d.expectedCheckIn ?? dateContext?.checkInDate ?? null,
+            expectedCheckOut: d.expectedCheckOut ?? dateContext?.checkOutDate ?? null,
+            decodedCheckIn: d.decodedCheckIn ?? null,
+            decodedCheckOut: d.decodedCheckOut ?? null,
+        };
+    };
+
     if (mergedRates.length === 0) {
+        const reason = isDomListPage
+            ? 'entity_list_page'
+            : (domFailReason || (!resolvedDateVerified ? 'unverified_dates' : 'empty_extraction'));
+        const mismatchDetails = domDropped.length > 0
+            ? domDropped.map(formatMismatch)
+            : [];
         return {
             valid: false,
-            reason: isDomListPage ? 'entity_list_page' : 'empty_extraction',
+            reason,
             mode,
             sourceUsed,
-            dateVerified: resolvedDateVerified,
+            dateVerified: reason === 'empty_extraction' || reason === 'entity_list_page' ? resolvedDateVerified : false,
             hotelName,
             entityId,
             otaRates: [],
+            providerCount: 0,
+            lowCoverage: false,
             bestPrice: null,
             officialPrice: null,
-            rejectedCount: 0,
+            rejectedCount: domDropped.length,
+            droppedRates: domDropped,
+            ...(mismatchDetails.length > 0 ? { mismatchDetails } : {}),
         };
     }
 
-    const linkDateCheck = verifyRateLinkDates(
-        mergedRates,
-        dateContext?.checkInDate,
-        dateContext?.checkOutDate,
-        { requireRateLinkDates: Boolean(dateContext?.requireRateLinkDates) },
-    );
+    const rowFilter = filterVerifiedOtaRates(mergedRates, {
+        checkInDate: dateContext?.checkInDate,
+        checkOutDate: dateContext?.checkOutDate,
+        nights: stayNights,
+        requireRateLinkDates: Boolean(dateContext?.requireRateLinkDates),
+    });
+    const combinedDropped = [...domDropped, ...rowFilter.droppedRates];
 
-    if (!resolvedDateVerified || !linkDateCheck.verified) {
-        const mismatchDetails = linkDateCheck.mismatchedLinks.length > 0
-            ? linkDateCheck.mismatchedLinks.map((m) => ({
-                name: m.provider,
-                expectedCheckIn: dateContext?.checkInDate ?? null,
-                expectedCheckOut: dateContext?.checkOutDate ?? null,
-                decodedCheckIn: m.observedCheckIn ?? null,
-                decodedCheckOut: m.observedCheckOut ?? null,
-            }))
+    if (!resolvedDateVerified || !rowFilter.verified) {
+        const mismatchDetails = combinedDropped.length > 0
+            ? combinedDropped.map(formatMismatch)
             : [{
                 name: 'page_stay_controls',
                 expectedCheckIn: dateContext?.checkInDate ?? null,
@@ -2542,8 +2695,8 @@ export function mergeExtractionResults({
             }];
         return {
             valid: false,
-            reason: !linkDateCheck.verified
-                ? (linkDateCheck.reason || 'rate_link_date_mismatch')
+            reason: !rowFilter.verified
+                ? (rowFilter.reason || 'rate_link_date_mismatch')
                 : 'unverified_dates',
             mode,
             sourceUsed,
@@ -2551,38 +2704,18 @@ export function mergeExtractionResults({
             hotelName,
             entityId,
             otaRates: [],
+            providerCount: 0,
+            lowCoverage: false,
             bestPrice: null,
             officialPrice: null,
-            rejectedCount: mergedRates.length,
+            rejectedCount: mergedRates.length + domDropped.length,
+            droppedRates: combinedDropped,
             mismatchDetails,
         };
     }
 
-    const linkPriceCheck = verifyRateLinkPrices(mergedRates, { nights: stayNights });
-    if (!linkPriceCheck.verified) {
-        const mismatchDetails = linkPriceCheck.mismatchedLinks.map((m) => ({
-            name: m.provider,
-            expectedPrice: m.displayedTotal,
-            decodedPrice: m.linkPrice,
-            currency: m.currency ?? null,
-        }));
-        return {
-            valid: false,
-            reason: linkPriceCheck.reason || 'rate_link_price_mismatch',
-            mode,
-            sourceUsed,
-            dateVerified: false,
-            hotelName,
-            entityId,
-            otaRates: [],
-            bestPrice: null,
-            officialPrice: null,
-            rejectedCount: mergedRates.length,
-            mismatchDetails,
-        };
-    }
-
-    const { bestPrice, officialPrice } = computeRateSummaries(mergedRates);
+    const verifiedRates = rowFilter.verifiedRates;
+    const { bestPrice, officialPrice } = computeRateSummaries(verifiedRates);
     return {
         valid: true,
         reason: null,
@@ -2591,10 +2724,13 @@ export function mergeExtractionResults({
         dateVerified: true,
         hotelName,
         entityId,
-        otaRates: mergedRates,
+        otaRates: verifiedRates,
+        providerCount: verifiedRates.length,
+        lowCoverage: verifiedRates.length < 3,
         bestPrice,
         officialPrice,
-        rejectedCount: 0,
+        droppedRates: combinedDropped,
+        rejectedCount: combinedDropped.length,
     };
 }
 

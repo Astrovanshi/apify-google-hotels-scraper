@@ -198,6 +198,8 @@ export function prepareDatasetItems({ merged, userData, scrapedAt = new Date().t
                 currency: merged.otaRates[0]?.currency ?? userData.currency,
                 bestPrice: merged.bestPrice,
                 officialPrice: merged.officialPrice,
+                providerCount: merged.otaRates.length,
+                lowCoverage: merged.otaRates.length < 3,
                 otaRates: merged.otaRates,
                 sourceUsed: merged.sourceUsed,
                 dateVerified: merged.dateVerified,
@@ -299,6 +301,7 @@ export function createRunInfoTracker(validatedInput, startedAt = new Date().toIS
     const proxyTiersUsed = new Set();
     const failures = [];
     const attemptLogs = [];
+    const droppedProviderLogs = [];
 
     const stats = {
         totalTargets: validatedInput
@@ -452,6 +455,24 @@ export function createRunInfoTracker(validatedInput, startedAt = new Date().toIS
         },
 
         /**
+         * Logs dropped individual provider rows when a hotel succeeds on remaining verified rows.
+         *
+         * @param {{ target: string, proxyTier?: { useResidential?: boolean } | null, droppedRates?: unknown[] }} params
+         */
+        recordDroppedProviders({ target, proxyTier = null, droppedRates = [] }) {
+            if (!Array.isArray(droppedRates) || droppedRates.length === 0) {
+                return;
+            }
+            droppedProviderLogs.push({
+                target,
+                tier: proxyTier?.useResidential ? 'RESIDENTIAL' : 'DATACENTER',
+                droppedCount: droppedRates.length,
+                droppedRates,
+                timestamp: new Date().toISOString(),
+            });
+        },
+
+        /**
          * @param {unknown} err
          */
         recordFatalError(err) {
@@ -495,6 +516,7 @@ export function createRunInfoTracker(validatedInput, startedAt = new Date().toIS
                 eventChargeLimitReached,
                 fatalError,
                 attemptLogs,
+                ...(droppedProviderLogs.length > 0 ? { droppedProviderLogs } : {}),
                 failures,
             };
         },

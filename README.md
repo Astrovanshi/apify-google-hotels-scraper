@@ -45,7 +45,7 @@ Each valid hotel record pushed to the default Dataset includes:
 
 - `hotelName`, `entityId`, `url`
 - `checkInDate`, `checkOutDate`, `adults`, `currency`
-- `bestPrice`, `officialPrice`
+- `bestPrice`, `officialPrice`, `providerCount`, `lowCoverage` (`true` when `providerCount < 3`)
 - `otaRates`: array of `{ provider, pricePerNight, totalStayWithTax, totalStayBeforeTax, currency, isOfficial, otaUrl }`
 - `dateVerified`, `sourceUsed`, `proxyFallback`, `proxyTierReason`, `scrapedAt`
 

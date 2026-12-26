@@ -623,6 +623,91 @@ test('runActor wires datacenter->residential fallback, zero-charge on block/unve
     assert.equal(runInfo7.attemptLogs[0].mismatchDetails[0].decodedPrice, 250);
     assert.ok(s7.kvs.has(runInfo7.attemptLogs[0].screenshotKey));
     assert.ok(s7.kvs.has(runInfo7.attemptLogs[1].htmlKey));
+
+    // Scenario 8: One provider ("Evendo") fails price check while "Booking.com" passes -> drops Evendo, logs it, emits Savoy with lowCoverage=true
+    const goodSavoyBooking = '/travel/lodging/clk?pcurl=https%3A%2F%2Fwww.booking.com%2F%3Fcheckin%3D2026-12-31%26checkout%3D2027-01-01%26selected_currency%3DUSD%26ext_price_total%3D8737.00';
+    const badEvendo = '/travel/lodging/clk?pcurl=https%3A%2F%2Fevendo.com%2F%3Fcheck_in%3D2026-12-31%26check_out%3D2027-01-01%26currency%3DUSD%26pdtotal%3D423.04';
+    const partialDropLogs = [];
+    const h8 = createMockHarness(
+        {
+            entities: ['The Savoy London'],
+            checkInDate: '2026-12-31',
+            checkOutDate: '2027-01-01',
+            adults: 2,
+            proxyCountry: 'US',
+            enableResidentialFallback: true,
+        },
+        {
+            getPageState: (req) => ({
+                status: 200,
+                url: req.url,
+                html: '<html><body>The Savoy partial provider drop</body></html>',
+                bodyText: 'The Savoy partial provider drop',
+                domSnapshot: {
+                    hotelName: 'The Savoy',
+                    entityId: 'ChUIqbjvp9r_u_oVGgkvbS8wMjIyMGQQAQ',
+                    pageContext: {
+                        displayedCheckIn: 'Thu, Dec 31',
+                        displayedCheckOut: 'Fri, Jan 1',
+                        displayedAdults: '2',
+                    },
+                    otaRates: [
+                        {
+                            provider: 'Evendo',
+                            labelTexts: ['Total per night', 'Stay total with taxes + fees'],
+                            priceTexts: ['$8,700', '$8,700'],
+                            otaUrl: badEvendo,
+                        },
+                        {
+                            provider: 'Booking.com',
+                            labelTexts: ['Total per night', 'Stay total with taxes + fees'],
+                            priceTexts: ['$8,737', '$8,737'],
+                            otaUrl: goodSavoyBooking,
+                        },
+                    ],
+                },
+            }),
+        },
+    );
+
+    const Base8 = h8.MockPlaywrightCrawler;
+    class PartialDropCrawler extends Base8 {
+        async run(reqs) {
+            const origHandler = this.opts.requestHandler;
+            this.opts.requestHandler = async (ctx) => origHandler({
+                ...ctx,
+                page: {
+                    ...ctx.page,
+                    locator: () => ({
+                        count: async () => 2,
+                        first: () => ({
+                            count: async () => 0,
+                            waitFor: async () => {},
+                        }),
+                    }),
+                },
+                log: {
+                    info: () => {},
+                    warning: (msg) => partialDropLogs.push(msg),
+                },
+            });
+            return super.run(reqs);
+        }
+    }
+
+    await runActor({ Actor: h8.mockActor, PlaywrightCrawler: PartialDropCrawler });
+    const s8 = h8.getState();
+    assert.equal(s8.pushedItems.length, 1);
+    assert.equal(s8.charges.length, 1);
+    assert.equal(s8.pushedItems[0].providerCount, 1);
+    assert.equal(s8.pushedItems[0].lowCoverage, true);
+    assert.equal(s8.pushedItems[0].otaRates.length, 1);
+    assert.equal(s8.pushedItems[0].otaRates[0].provider, 'Booking.com');
+    assert.ok(partialDropLogs.some((m) => /DROPPED PROVIDERS.*Evendo.*rate_link_price_mismatch/.test(m)));
+    const runInfo8 = s8.kvs.get('RUN_INFO');
+    assert.equal(runInfo8.status, 'SUCCEEDED');
+    assert.equal(runInfo8.droppedProviderLogs.length, 1);
+    assert.equal(runInfo8.droppedProviderLogs[0].droppedRates[0].provider, 'Evendo');
 });
 
 function MockPlaywrightCrawlerWithLog(harness, loggedWarnings) {

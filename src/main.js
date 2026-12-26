@@ -740,7 +740,9 @@ async function collectDomSnapshot(page, mode) {
             const priceSourceText = leafTexts.length > 0 ? leafTexts.join(' ') : rowText;
             const allPrices = [...priceSourceText.matchAll(/(?:US\$|CA\$|AU\$|C\$|A\$|[$€£₹¥])\s*\d[\d,.]*(?:\s*(?:Cr|L|K))?\b/gi)].map((m) => m[0]);
             const uniquePrices = [...new Set(allPrices)];
+            const badgeText = cleanText(node.querySelector('[data-click-type="269"]'));
             const isOfficial = node.getAttribute('data-official') === 'true'
+                || /\bofficial\s*(?:site|website|hotel)?\b/i.test(badgeText)
                 || leafTexts.some((t) => /\bofficial\s*(?:site|website)?\b/i.test(t))
                 || /\bofficial\s*(?:site|website)?\b/i.test(rowText);
 
@@ -943,6 +945,36 @@ export async function runActor(deps = {}) {
                                 ? 'a[href*="/travel/search?"][href*="qs="][aria-label], a[href*="/travel/hotels/entity/"]'
                                 : 'a[href^="/travel/lodging/clk"], a[href^="/travel/clk"]';
                             await page.locator(resultSelector).first().waitFor({ state: 'attached', timeout: 8000 }).catch(() => {});
+
+                            if (userData.mode === 'entity') {
+                                const expandMoreIfVisible = async () => {
+                                    const viewMoreBtn = page.locator('button:has-text("View more options"):visible, [role="button"]:has-text("View more options"):visible, button:has-text("More options"):visible').first();
+                                    if (await viewMoreBtn.count() > 0) {
+                                        await viewMoreBtn.scrollIntoViewIfNeeded?.().catch(() => {});
+                                        await viewMoreBtn.click({ timeout: 4000, noWaitAfter: true }).catch(() => {});
+                                        await page.waitForTimeout?.(1500);
+                                        return true;
+                                    }
+                                    return false;
+                                };
+
+                                await expandMoreIfVisible();
+                                const clkLocator = page.locator('a[href^="/travel/lodging/clk"]');
+                                const clkCountBeforeTab = typeof clkLocator?.count === 'function'
+                                    ? await clkLocator.count().catch(() => 0)
+                                    : 0;
+                                if (clkCountBeforeTab < 3) {
+                                    const pricesTab = page.locator('[role="tab"]:has-text("Prices"):visible').first();
+                                    if (typeof pricesTab?.count === 'function' && await pricesTab.count() > 0) {
+                                        const isSelected = await pricesTab.getAttribute?.('aria-selected')?.catch?.(() => null) ?? null;
+                                        if (isSelected !== 'true') {
+                                            await pricesTab.click?.({ timeout: 4000, noWaitAfter: true }).catch(() => {});
+                                            await page.waitForTimeout?.(1500);
+                                            await expandMoreIfVisible();
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         let domSnapshot = await collectDomSnapshot(page, userData.mode);
@@ -1087,6 +1119,26 @@ export async function runActor(deps = {}) {
                                 htmlKey: artifacts.htmlKey,
                             });
                             return;
+                        }
+
+                        if (Array.isArray(merged.droppedRates) && merged.droppedRates.length > 0) {
+                            runTracker.recordDroppedProviders({
+                                target: userData.target,
+                                proxyTier: userData.proxyTier,
+                                droppedRates: merged.droppedRates,
+                            });
+                            const droppedSummary = merged.droppedRates.slice(0, 10).map((d) => {
+                                if (d.expectedPrice !== undefined || d.decodedPrice !== undefined) {
+                                    return `"${d.provider}": ${d.reason} (displayed=${d.expectedPrice ?? '?'} link=${d.decodedPrice ?? '?'} ${d.currency ?? ''})`;
+                                }
+                                return `"${d.provider}": ${d.reason} (expected=${d.expectedCheckIn ?? '?'}..${d.expectedCheckOut ?? '?'} decoded=${d.decodedCheckIn ?? 'null'}..${d.decodedCheckOut ?? 'null'})`;
+                            }).join(' | ');
+                            const dropMsg = `[DROPPED PROVIDERS] target="${userData.target}" dropped=${merged.droppedRates.length} kept=${merged.otaRates.length}: ${droppedSummary}`;
+                            if (typeof log?.warning === 'function') {
+                                log.warning(dropMsg);
+                            } else {
+                                console.warn(dropMsg);
+                            }
                         }
 
                         const itemsToPush = prepareDatasetItems({ merged, userData });

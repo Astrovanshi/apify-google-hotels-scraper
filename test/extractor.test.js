@@ -928,3 +928,126 @@ test('pricePerNight, totalStayWithTax, totalStayBeforeTax (1 and 4 nights), nest
     assert.equal(official1N.otaRates[0].totalStayWithTax, 3542);
     assert.equal(official1N.otaRates[0].totalStayBeforeTax, 3100);
 });
+
+test('Per-row verification drops only failing providers, logs them, computes providerCount & lowCoverage, and fails only when no verified rows remain', () => {
+    const goodBookingUrl = '/travel/lodging/clk?pcurl=https%3A%2F%2Fwww.booking.com%2F%3Fcheckin%3D2026-12-31%26checkout%3D2027-01-01%26selected_currency%3DUSD%26ext_price_total%3D3686.98%26ext_price_tax%3D476.98';
+    const goodExpediaUrl = '/travel/lodging/clk?pcurl=https%3A%2F%2Fwww.expedia.com%2F%3FstartDate%3D2026-12-31%26endDate%3D2027-01-01%26mpg%3DUSD%26mpf%3D3690.00%26mpj%3D480.00';
+    const badPriceEvendoUrl = '/travel/lodging/clk?pcurl=https%3A%2F%2Fevendo.com%2F%3Fcheck_in%3D2026-12-31%26check_out%3D2027-01-01%26currency%3DUSD%26pdtotal%3D423.04%26pdtax%3D54.04';
+    const badDateAgodaUrl = '/travel/lodging/clk?pcurl=https%3A%2F%2Fwww.agoda.com%2F%3FCkInYear%3D2027%26CkInMonth%3D02%26CkInDay%3D08%26CkOutYear%3D2027%26CkOutMonth%3D02%26CkOutDay%3D09';
+
+    // 1. Two valid providers + two bad providers (1 price mismatch, 1 date mismatch) -> hotel SUCCEEDS with 2 verified rows, lowCoverage=true
+    const partialDrop = extractEntityOtaRates(
+        {
+            hotelName: 'The Savoy',
+            entityId: 'ChUIqbjvp9r_u_oVGgkvbS8wMjIyMGQQAQ',
+            pageContext: { displayedCheckIn: 'Thu, Dec 31', displayedCheckOut: 'Fri, Jan 1', displayedAdults: '2' },
+            otaRates: [
+                {
+                    provider: 'Evendo',
+                    labelTexts: ['Total per night', 'Stay total with taxes + fees'],
+                    priceTexts: ['$3,700', '$3,700'],
+                    otaUrl: badPriceEvendoUrl,
+                },
+                {
+                    provider: 'Agoda',
+                    labelTexts: ['Total per night', 'Stay total with taxes + fees'],
+                    priceTexts: ['$3,650', '$3,650'],
+                    otaUrl: badDateAgodaUrl,
+                },
+                {
+                    provider: 'Booking.com',
+                    labelTexts: ['Total per night', 'Stay total with taxes + fees'],
+                    priceTexts: ['$3,687', '$3,687'],
+                    otaUrl: goodBookingUrl,
+                },
+                {
+                    provider: 'Expedia.com',
+                    labelTexts: ['Total per night', 'Stay total with taxes + fees'],
+                    priceTexts: ['$3,690', '$3,690'],
+                    otaUrl: goodExpediaUrl,
+                },
+            ],
+        },
+        { checkInDate: '2026-12-31', checkOutDate: '2027-01-01', adults: 2, currency: 'USD', requireRateLinkDates: true },
+    );
+
+    assert.equal(partialDrop.dateVerified, true);
+    assert.equal(partialDrop.providerCount, 2);
+    assert.equal(partialDrop.lowCoverage, true);
+    assert.deepEqual(partialDrop.otaRates.map((r) => r.provider), ['Booking.com', 'Expedia.com']);
+    assert.equal(partialDrop.bestPrice, 3687);
+    assert.equal(partialDrop.droppedRates.length, 2);
+    assert.equal(partialDrop.droppedRates[0].provider, 'Agoda');
+    assert.equal(partialDrop.droppedRates[0].reason, 'rate_link_date_mismatch');
+    assert.equal(partialDrop.droppedRates[1].provider, 'Evendo');
+    assert.equal(partialDrop.droppedRates[1].reason, 'rate_link_price_mismatch');
+
+    const mergedPartial = mergeExtractionResults({
+        mode: 'entity',
+        domItems: partialDrop,
+        dateContext: {
+            checkInDate: '2026-12-31',
+            checkOutDate: '2027-01-01',
+            adults: 2,
+            requireRateLinkDates: true,
+            displayedCheckIn: 'Thu, Dec 31',
+            displayedCheckOut: 'Fri, Jan 1',
+            displayedAdults: '2',
+        },
+    });
+    assert.equal(mergedPartial.valid, true);
+    assert.equal(mergedPartial.providerCount, 2);
+    assert.equal(mergedPartial.lowCoverage, true);
+    assert.equal(mergedPartial.droppedRates.length, 2);
+
+    // 2. When >= 3 verified providers remain, lowCoverage is false
+    const highCov = mergeExtractionResults({
+        mode: 'entity',
+        domItems: {
+            hotelName: 'Pod 51',
+            entityId: 'ChgI7amOooeH09krGgwvZy8xMnFmeHdsMWsQAQ',
+            otaRates: [
+                { provider: 'Booking.com', pricePerNight: 379, totalStayWithTax: 379, otaUrl: goodBookingUrl.replace('3686.98', '379.00') },
+                { provider: 'Expedia.com', pricePerNight: 380, totalStayWithTax: 380, otaUrl: goodExpediaUrl.replace('3690.00', '380.00') },
+                { provider: 'Clicktrip.com', pricePerNight: 385, totalStayWithTax: 385, otaUrl: 'https://clicktrip.com/hotels/details/abc' },
+            ],
+        },
+        dateContext: {
+            checkInDate: '2026-12-31',
+            checkOutDate: '2027-01-01',
+            adults: 2,
+            requireRateLinkDates: true,
+            displayedCheckIn: 'Thu, Dec 31',
+            displayedCheckOut: 'Fri, Jan 1',
+            displayedAdults: '2',
+        },
+    });
+    assert.equal(highCov.valid, true);
+    assert.equal(highCov.providerCount, 3);
+    assert.equal(highCov.lowCoverage, false);
+
+    // 3. When dated rows all fail and only undated Clicktrip remains under requireRateLinkDates=true, hotel MUST fail
+    const undatedOnlyLeft = mergeExtractionResults({
+        mode: 'entity',
+        domItems: {
+            hotelName: 'The Savoy',
+            entityId: 'ChUIqbjvp9r_u_oVGgkvbS8wMjIyMGQQAQ',
+            otaRates: [
+                { provider: 'Agoda', pricePerNight: 8737, totalStayWithTax: 8737, otaUrl: badDateAgodaUrl },
+                { provider: 'Clicktrip.com', pricePerNight: 8800, totalStayWithTax: 8800, otaUrl: 'https://clicktrip.com/hotels/details/abc' },
+            ],
+        },
+        dateContext: {
+            checkInDate: '2026-12-31',
+            checkOutDate: '2027-01-01',
+            adults: 2,
+            requireRateLinkDates: true,
+            displayedCheckIn: 'Thu, Dec 31',
+            displayedCheckOut: 'Fri, Jan 1',
+            displayedAdults: '2',
+        },
+    });
+    assert.equal(undatedOnlyLeft.valid, false);
+    assert.equal(undatedOnlyLeft.reason, 'rate_link_date_mismatch');
+    assert.deepEqual(undatedOnlyLeft.otaRates, []);
+});
