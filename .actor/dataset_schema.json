@@ -120,8 +120,8 @@
         "component": "table",
         "properties": {
           "hotelName": { "label": "Hotel", "format": "text" },
-          "checkInDate": { "label": "Check-in", "format": "date" },
-          "checkOutDate": { "label": "Check-out", "format": "date" },
+          "checkInDate": { "label": "Check-in", "format": "text" },
+          "checkOutDate": { "label": "Check-out", "format": "text" },
           "currency": { "label": "Currency", "format": "text" },
           "bestPrice": { "label": "Best Price", "format": "number" },
           "officialPrice": { "label": "Official Price", "format": "number" },
