@@ -1169,6 +1169,13 @@ function normalizeOtaRateObject(raw, fallbackCurrency = null, nights = 1) {
         }
     }
 
+    // On 1-night stays, if p1 captured the US before-tax rate while totalStayWithTax has the tax-inclusive total
+    // (e.g. Official Site showing $3,100 before tax and $3,542 with tax), align pricePerNight with totalStayWithTax.
+    if (stayNights === 1 && totalStayWithTax !== null && pricePerNight !== null && pricePerNight < totalStayWithTax - 2) {
+        totalStayBeforeTax = totalStayBeforeTax ?? pricePerNight;
+        pricePerNight = totalStayWithTax;
+    }
+
     if (pricePerNight === null && totalStayWithTax === null && totalStayBeforeTax === null) {
         return null;
     }

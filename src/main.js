@@ -220,7 +220,18 @@ async function syncGoogleHotelsUi(page, userData, log) {
                     await checkInInput.scrollIntoViewIfNeeded?.().catch(() => {});
                     await checkInInput.click({ timeout: 8000, noWaitAfter: true });
                     try {
-                        await page.locator('[role="dialog"]:visible [data-iso]').first().waitFor({ state: 'visible', timeout: 4000 });
+                        await page.waitForFunction(() => {
+                            return [...document.querySelectorAll('[role="dialog"]')].some((d) => {
+                                const dr = d.getBoundingClientRect();
+                                if (dr.width <= 100 || dr.height <= 100) {
+                                    return false;
+                                }
+                                return [...d.querySelectorAll('[data-iso]')].some((el) => {
+                                    const r = el.getBoundingClientRect();
+                                    return r.width > 0 && r.height > 0 && r.left >= dr.left - 2 && r.right <= dr.right + 2;
+                                });
+                            });
+                        }, { timeout: 5000 });
                         return true;
                     } catch {
                         await page.waitForTimeout?.(400);

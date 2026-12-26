@@ -913,4 +913,18 @@ test('pricePerNight, totalStayWithTax, totalStayBeforeTax (1 and 4 nights), nest
     assert.equal(usPlazaEntity.otaRates[1].pricePerNight, 3687);
     assert.equal(usPlazaEntity.otaRates[1].totalStayWithTax, 3687);
     assert.equal(usPlazaEntity.otaRates[1].totalStayBeforeTax, 3210);
+
+    // 1-night legacy [beforeTax, withTax] pair (e.g. Official Site $3,100 / $3,542) aligns pricePerNight & totalStayBeforeTax
+    const official1N = extractEntityOtaRates(
+        {
+            hotelName: 'The Plaza',
+            entityId: 'ChUIneeg3YDGqvthGgkvbS8wNDJ5N2oQAQ',
+            pageContext: { displayedCheckIn: 'Thu, Dec 31', displayedCheckOut: 'Fri, Jan 1', displayedAdults: '2' },
+            otaRates: [{ provider: 'The Plaza', price: '$3,100', price2: '$3,542', isOfficial: true, otaUrl: null }],
+        },
+        { checkInDate: '2026-12-31', checkOutDate: '2027-01-01', adults: 2, currency: 'USD' },
+    );
+    assert.equal(official1N.otaRates[0].pricePerNight, 3542);
+    assert.equal(official1N.otaRates[0].totalStayWithTax, 3542);
+    assert.equal(official1N.otaRates[0].totalStayBeforeTax, 3100);
 });
