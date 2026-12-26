@@ -186,11 +186,23 @@ export function validateInput(input, options = {}) {
         ? 20
         : validatePositiveInt(input.maxHotelsPerQuery, 'maxHotelsPerQuery');
 
-    const queries = validateTargetList(input.queries, 'queries');
+    if (input.queries !== undefined) {
+        if (!Array.isArray(input.queries) || input.queries.length > 0) {
+            throw new InputValidationError(
+                'Search mode ("queries") is disabled because Google Hotels search results can display stale promotional prices; pass hotel entity IDs ("Ch...") or exact hotel names in "entities" instead.',
+                'queries',
+            );
+        }
+    }
+
+    const queries = [];
     const entities = validateTargetList(input.entities, 'entities');
 
-    if (requireTargets && queries.length === 0 && entities.length === 0) {
-        throw new InputValidationError('At least one entry in queries or entities is required.', 'queries');
+    if (requireTargets && entities.length === 0) {
+        throw new InputValidationError(
+            'At least one hotel entry in "entities" is required (search mode "queries" is disabled).',
+            'entities',
+        );
     }
 
     const proxyCountry = validateCountryCode(input.proxyCountry);

@@ -10,12 +10,11 @@ import {
     prepareDatasetItems,
     shouldFallbackToResidential,
 } from '../src/crawlerHelpers.js';
-import { validateInput } from '../src/proxyConfig.js';
+import { InputValidationError, validateInput } from '../src/proxyConfig.js';
 import { runActor } from '../src/main.js';
 
 test('buildInitialRequests and buildProxyConfigurationOptions apply US datacenter-first vs non-US residential', () => {
     const usInput = validateInput({
-        queries: ['New York hotels'],
         entities: ['ChIJN1t_tDeuEmsRUsoyG83frY4', 'The Plaza Hotel'],
         checkInDate: '2026-10-01',
         checkOutDate: '2026-10-04',
@@ -28,13 +27,13 @@ test('buildInitialRequests and buildProxyConfigurationOptions apply US datacente
     const usPlan = buildInitialRequests(usInput);
     assert.equal(usPlan.initialTier.useResidential, false);
     assert.deepEqual(buildProxyConfigurationOptions(usPlan.initialTier), { countryCode: 'US' });
-    assert.equal(usPlan.requests.length, 3);
-    assert.equal(usPlan.requests[0].userData.mode, 'search');
-    assert.equal(usPlan.requests[1].userData.isEntityId, true);
-    assert.equal(usPlan.requests[2].userData.isEntityId, false);
+    assert.equal(usPlan.requests.length, 2);
+    assert.equal(usPlan.requests[0].userData.mode, 'entity');
+    assert.equal(usPlan.requests[0].userData.isEntityId, true);
+    assert.equal(usPlan.requests[1].userData.isEntityId, false);
 
     const gbInput = validateInput({
-        queries: ['London hotels'],
+        entities: ['The Ritz London'],
         checkInDate: '2026-10-01',
         checkOutDate: '2026-10-04',
         proxyCountry: 'GB',
@@ -46,6 +45,11 @@ test('buildInitialRequests and buildProxyConfigurationOptions apply US datacente
         groups: ['RESIDENTIAL'],
         countryCode: 'GB',
     });
+
+    assert.throws(
+        () => buildInitialRequests({ queries: ['New York hotels'], entities: [], checkInDate: '2026-10-01', checkOutDate: '2026-10-04', adults: 2, currency: 'USD', maxHotelsPerQuery: 20, proxyCountry: 'US', enableResidentialFallback: true, hl: 'en' }),
+        (err) => err instanceof InputValidationError && err.field === 'queries',
+    );
 });
 
 test('prepareDatasetItems and computeChargeDecision attach proxyFallback and guarantee zero charge on invalid runs', () => {
@@ -117,8 +121,7 @@ test('prepareDatasetItems and computeChargeDecision attach proxyFallback and gua
 
 test('createRunInfoTracker produces accurate RUN_INFO across SUCCEEDED, PARTIAL_SUCCESS, and FAILED states', () => {
     const input = validateInput({
-        queries: ['NYC'],
-        entities: ['ChIJN1t_tDeuEmsRUsoyG83frY4'],
+        entities: ['ChIJN1t_tDeuEmsRUsoyG83frY4', 'The Plaza Hotel'],
         checkInDate: '2026-10-01',
         checkOutDate: '2026-10-04',
     });
@@ -262,10 +265,10 @@ test('runActor wires datacenter->residential fallback, zero-charge on block/unve
         };
     };
 
-    // Scenario 1: US search gets CAPTCHA on datacenter Pass 1 -> retries RESIDENTIAL Pass 2 -> succeeds & charges 1
+    // Scenario 1: US entity gets CAPTCHA on datacenter Pass 1 -> retries RESIDENTIAL Pass 2 -> succeeds & charges 1
     const h1 = createMockHarness(
         {
-            queries: ['Seattle hotels'],
+            entities: ['ChIJEdgewater12345'],
             checkInDate: '2026-11-10',
             checkOutDate: '2026-11-12',
             adults: 2,
@@ -286,17 +289,23 @@ test('runActor wires datacenter->residential fallback, zero-charge on block/unve
                 return {
                     status: 200,
                     url: req.url,
-                    html: '<html><body>Seattle Hotel $250</body></html>',
-                    bodyText: 'Seattle Hotel $250',
+                    html: '<html><body>Edgewater Hotel $250</body></html>',
+                    bodyText: 'Edgewater Hotel $250',
                     rpcResponses: [],
                     domSnapshot: {
+                        hotelName: 'Edgewater Hotel',
+                        entityId: 'ChIJEdgewater12345',
                         pageContext: {
                             displayedCheckIn: '2026-11-10',
                             displayedCheckOut: '2026-11-12',
                             displayedAdults: 2,
                         },
-                        items: [
-                            { name: 'Edgewater Hotel', entityId: 'ChIJEdgewater12345', priceText: '$250' },
+                        otaRates: [
+                            {
+                                provider: 'Booking.com',
+                                price: '$250',
+                                otaUrl: '/travel/lodging/clk?pcurl=https%3A%2F%2Fwww.booking.com%2F%3Fcheckin%3D2026-11-10%26checkout%3D2026-11-12',
+                            },
                         ],
                     },
                 };
@@ -313,7 +322,7 @@ test('runActor wires datacenter->residential fallback, zero-charge on block/unve
         { groups: ['RESIDENTIAL'], countryCode: 'US' },
     ]);
     assert.equal(s1.pushedItems.length, 1);
-    assert.equal(s1.pushedItems[0].name, 'Edgewater Hotel');
+    assert.equal(s1.pushedItems[0].hotelName, 'Edgewater Hotel');
     assert.equal(s1.pushedItems[0].proxyFallback, true);
     assert.deepEqual(s1.charges, [{ eventName: 'hotel-result', count: 1 }]);
 
@@ -369,7 +378,7 @@ test('runActor wires datacenter->residential fallback, zero-charge on block/unve
     // Scenario 3: Invalid input calls Actor.fail (not Actor.exit), writes RUN_INFO with fatalError, 0 charges
     const h3 = createMockHarness(
         {
-            queries: ['Seattle hotels'],
+            entities: ['The Plaza Hotel'],
             checkInDate: '2026-11-12',
             checkOutDate: '2026-11-10',
         },
@@ -431,21 +440,21 @@ test('runActor wires datacenter->residential fallback, zero-charge on block/unve
     assert.match(loggedWarnings[0], /DATACENTER FAIL.*entity_list_page/);
     assert.match(loggedWarnings[1], /RESIDENTIAL FAIL.*entity_list_page/);
 
-    // Failure artifact KVS keys and Scenario 5: forced search_price_date_mismatch logs expected vs decoded ts= dates & saves PNG + HTML to KVS
+    // Failure artifact KVS keys and Scenario 5: forced rate_link_date_mismatch logs expected vs decoded dates & saves PNG + HTML to KVS
     const keys = buildFailureArtifactKeys({
         proxyTier: { useResidential: true },
-        mode: 'search',
-        target: 'New York hotels',
+        mode: 'entity',
+        target: 'The Plaza',
         attemptIndex: 2,
     });
-    assert.equal(keys.screenshotKey, 'FAIL_RESIDENTIAL_search_New_York_hotels_2.png');
-    assert.equal(keys.htmlKey, 'FAIL_RESIDENTIAL_search_New_York_hotels_2.html');
+    assert.equal(keys.screenshotKey, 'FAIL_RESIDENTIAL_entity_The_Plaza_2.png');
+    assert.equal(keys.htmlKey, 'FAIL_RESIDENTIAL_entity_The_Plaza_2.html');
 
-    const staleSearchTsUrl = 'https://www.google.com/travel/search?q=New%20York%20hotels&qs=CAEyIkNoVUluZWVnM1lER3F2dGhHZ2t2YlM4d05ESjVOMm9RQVE4AEgA&ts=CAEaNRoXEhUKCS9tLzAyXzI4NjoITmV3IFlvcmsaGhIaEhQKBwjrDxABGAYSBwjrDxABGAcYATICEAAqBwoFOgNJTlI';
+    const staleRateUrl = '/travel/lodging/clk?pc=1&pcurl=https%3A%2F%2Fwww.booking.com%2F%3Fcheckin%3D2027-01-06%26checkout%3D2027-01-07';
     const mismatchLogs = [];
     const h5 = createMockHarness(
         {
-            queries: ['New York hotels'],
+            entities: ['The Plaza'],
             checkInDate: '2026-12-31',
             checkOutDate: '2027-01-01',
             adults: 2,
@@ -456,15 +465,17 @@ test('runActor wires datacenter->residential fallback, zero-charge on block/unve
             getPageState: (req) => ({
                 status: 200,
                 url: req.url,
-                html: '<html><body>New York hotels stale ts</body></html>',
-                bodyText: 'New York hotels stale ts',
+                html: '<html><body>The Plaza stale rate links</body></html>',
+                bodyText: 'The Plaza stale rate links',
                 domSnapshot: {
+                    hotelName: 'The Plaza',
+                    entityId: 'ChUIneeg3YDGqvthGgkvbS8wNDJ5N2oQAQ',
                     pageContext: {
                         displayedCheckIn: 'Thu, Dec 31',
                         displayedCheckOut: 'Fri, Jan 1',
                         displayedAdults: '2',
                     },
-                    items: [{ name: 'The Plaza', href: staleSearchTsUrl, priceText: '$3542' }],
+                    otaRates: [{ provider: 'Booking.com', price: '$3542', otaUrl: staleRateUrl }],
                 },
             }),
         },
@@ -478,7 +489,6 @@ test('runActor wires datacenter->residential fallback, zero-charge on block/unve
                 ...ctx,
                 page: {
                     ...ctx.page,
-                    // Expose locator stub so requireBrowserPriceDates activates strictly like live Playwright
                     locator: () => ({
                         first: () => ({
                             count: async () => 0,
@@ -514,6 +524,27 @@ test('runActor wires datacenter->residential fallback, zero-charge on block/unve
     assert.equal(s5.kvsMeta.get(runInfo5.attemptLogs[0].htmlKey).contentType, 'text/html');
     assert.ok(s5.kvs.has(runInfo5.attemptLogs[1].screenshotKey));
     assert.ok(s5.kvs.has(runInfo5.attemptLogs[1].htmlKey));
+
+    // Scenario 6: Submitting disabled search mode ("queries") rejects cleanly via Actor.fail with zero charges and zero items
+    const h6 = createMockHarness(
+        {
+            queries: ['New York hotels'],
+            checkInDate: '2026-12-31',
+            checkOutDate: '2027-01-01',
+        },
+        { getPageState: () => ({}) },
+    );
+    await assert.rejects(
+        () => runActor({ Actor: h6.mockActor, PlaywrightCrawler: h6.MockPlaywrightCrawler }),
+        (err) => err instanceof InputValidationError && err.field === 'queries' && /disabled/i.test(err.message),
+    );
+    const s6 = h6.getState();
+    assert.equal(s6.failed, true);
+    assert.equal(s6.exited, false);
+    assert.equal(s6.pushedItems.length, 0);
+    assert.equal(s6.charges.length, 0);
+    assert.equal(s6.kvs.get('RUN_INFO').status, 'FAILED');
+    assert.match(s6.kvs.get('RUN_INFO').fatalError, /Search mode \("queries"\) is disabled/);
 });
 
 function MockPlaywrightCrawlerWithLog(harness, loggedWarnings) {

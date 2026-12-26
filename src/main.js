@@ -778,6 +778,9 @@ export async function runActor(deps = {}) {
                 ],
                 requestHandler: async ({ page, request, response, log }) => {
                     const { userData } = request;
+                    if (userData.mode !== 'entity') {
+                        throw new Error(`Search mode is disabled; unsupported request mode "${String(userData.mode)}".`);
+                    }
                     runTracker.recordAttempt(userData.proxyTier);
 
                     try {

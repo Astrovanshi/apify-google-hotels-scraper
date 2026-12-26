@@ -60,9 +60,8 @@ test('validateAdults enforces integer >= 1', () => {
     }
 });
 
-test('validateInput normalizes valid defaults and enforces requireTargets option', () => {
+test('validateInput normalizes valid defaults and rejects disabled search queries', () => {
     const normalized = validateInput({
-        queries: ['  New York hotels  '],
         entities: ['ChIJN1t_tDeuEmsRUsoyG83frY4', '  The Plaza Hotel  '],
         checkInDate: '2026-08-10',
         checkOutDate: '2026-08-15',
@@ -71,7 +70,7 @@ test('validateInput normalizes valid defaults and enforces requireTargets option
     });
 
     assert.deepEqual(normalized, {
-        queries: ['New York hotels'],
+        queries: [],
         entities: ['ChIJN1t_tDeuEmsRUsoyG83frY4', 'The Plaza Hotel'],
         checkInDate: '2026-08-10',
         checkOutDate: '2026-08-15',
@@ -86,12 +85,12 @@ test('validateInput normalizes valid defaults and enforces requireTargets option
 
     assert.throws(
         () => validateInput({ checkInDate: '2026-08-10', checkOutDate: '2026-08-15' }, { requireTargets: true }),
-        (err) => err instanceof InputValidationError,
+        (err) => err instanceof InputValidationError && err.field === 'entities',
     );
 
     assert.throws(
-        () => validateInput({ queries: ['https://www.google.com/travel/hotels'], checkInDate: '2026-08-10', checkOutDate: '2026-08-15' }),
-        (err) => err instanceof InputValidationError && err.field === 'queries',
+        () => validateInput({ queries: ['New York hotels'], checkInDate: '2026-08-10', checkOutDate: '2026-08-15' }),
+        (err) => err instanceof InputValidationError && err.field === 'queries' && /disabled/i.test(err.message),
     );
 });
 

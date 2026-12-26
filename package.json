@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Extract Google Hotels search results, nightly & total prices, and OTA rate-parity links by city, hotel name, or entity ID.",
+  "description": "Extract live Google Hotels OTA rate-parity offers for specific hotel entity IDs or exact hotel names with stay-date verification.",
   "engines": {
     "node": ">=22.0.0"
   },

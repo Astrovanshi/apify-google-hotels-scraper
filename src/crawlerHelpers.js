@@ -1,15 +1,16 @@
 import {
+    InputValidationError,
     buildEntityUrl,
-    buildSearchUrl,
     isGoogleEntityId,
     resolveProxyTier,
 } from './proxyConfig.js';
 
 /**
  * Builds deterministic initial Crawlee request descriptors from validated Actor input.
+ * Search mode (`queries`) is disabled; only entity OTA rate extraction (`entities`) is supported.
  *
  * @param {{
- *   queries: string[],
+ *   queries?: string[],
  *   entities: string[],
  *   checkInDate: string,
  *   checkOutDate: string,
@@ -26,6 +27,13 @@ import {
  * }}
  */
 export function buildInitialRequests(validatedInput) {
+    if (Array.isArray(validatedInput?.queries) && validatedInput.queries.length > 0) {
+        throw new InputValidationError(
+            'Search mode ("queries") is disabled; pass hotel entity IDs ("Ch...") or exact hotel names in "entities" instead.',
+            'queries',
+        );
+    }
+
     const initialTier = resolveProxyTier({
         proxyCountry: validatedInput.proxyCountry,
         enableResidentialFallback: validatedInput.enableResidentialFallback,
@@ -34,35 +42,6 @@ export function buildInitialRequests(validatedInput) {
 
     const tierTag = initialTier.useResidential ? 'res' : 'dc';
     const requests = [];
-
-    for (const query of validatedInput.queries) {
-        const url = buildSearchUrl({
-            query,
-            checkInDate: validatedInput.checkInDate,
-            checkOutDate: validatedInput.checkOutDate,
-            adults: validatedInput.adults,
-            currency: validatedInput.currency,
-            hl: validatedInput.hl,
-        });
-        requests.push({
-            url,
-            uniqueKey: `search:${query}:${tierTag}`,
-            userData: {
-                mode: 'search',
-                target: query,
-                url,
-                checkInDate: validatedInput.checkInDate,
-                checkOutDate: validatedInput.checkOutDate,
-                adults: validatedInput.adults,
-                currency: validatedInput.currency,
-                maxHotelsPerQuery: validatedInput.maxHotelsPerQuery,
-                proxyCountry: validatedInput.proxyCountry,
-                enableResidentialFallback: validatedInput.enableResidentialFallback,
-                isBlockedRetry: false,
-                proxyTier: initialTier,
-            },
-        });
-    }
 
     for (const entity of validatedInput.entities) {
         const url = buildEntityUrl({
