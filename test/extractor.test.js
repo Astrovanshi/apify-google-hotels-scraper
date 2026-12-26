@@ -3,11 +3,17 @@ import assert from 'node:assert/strict';
 import {
     decodeEntityIdFromQs,
     detectPageBlock,
+    extractDatesFromOtaUrl,
+    extractDatesFromSearchTs,
     extractEntityOtaRates,
     extractSearchResultsFromDom,
+    isResultsListHeading,
+    isValidBookingProvider,
     mergeExtractionResults,
     parseBatchexecutePayloads,
     parsePriceValue,
+    verifyRateLinkDates,
+    verifySearchPriceDates,
     verifyStayContext,
 } from '../src/extractor.js';
 
@@ -480,4 +486,240 @@ test('Slice 4 regression: decodeEntityIdFromQs, Number of travelers matching, an
     assert.equal(parsedEntity.otaRates[0].price2, 218);
     assert.equal(parsedEntity.otaRates[0].otaUrl, 'https://www.google.com/travel/lodging/clk?pc=def456');
     assert.equal(parsedEntity.otaRates[1].isOfficial, true);
+});
+
+test('Date mismatch in OTA rate links, list-page detection, and room-type provider filtering', () => {
+    // 1. Partner OTA URL date extraction across formats
+    assert.deepEqual(
+        extractDatesFromOtaUrl('/travel/lodging/clk?pc=x&pcurl=https%3A%2F%2Fwww.booking.com%2Fsearchresults.en.html%3Fcheckin%3D2026-12-31%26checkout%3D2027-01-01'),
+        { checkInDate: '2026-12-31', checkOutDate: '2027-01-01' },
+    );
+    assert.deepEqual(
+        extractDatesFromOtaUrl('https://www.google.com/travel/lodging/clk?pcurl=https%3A%2F%2Fwww.goibibo.com%2F%3Fcheckin%3D20270127%26checkout%3D20270128'),
+        { checkInDate: '2027-01-27', checkOutDate: '2027-01-28' },
+    );
+    assert.deepEqual(
+        extractDatesFromOtaUrl('https://www.google.com/travel/lodging/clk?pcurl=https%3A%2F%2Freservations.travelclick.com%2F987%3Fdatein%3D12%2F31%2F2026%26nights%3D1'),
+        { checkInDate: '2026-12-31', checkOutDate: '2027-01-01' },
+    );
+    assert.deepEqual(
+        extractDatesFromOtaUrl('https://www.google.com/travel/lodging/clk?pcurl=https%3A%2F%2Fh-en.reserving.com%2F%3Ffecha_entrada%3D31%2F12%2F2026%26fecha_salida%3D01%2F01%2F2027'),
+        { checkInDate: '2026-12-31', checkOutDate: '2027-01-01' },
+    );
+
+    // 2. Rate link date mismatch must set dateVerified=false and block merge emission even if UI header dates match
+    const mismatchedSnapshot = {
+        hotelName: 'Hilton Garden Inn Queens/JFK Airport',
+        detailAnchorHref: '/travel/search?q=Hilton&qs=MiZDaGdJcHUyRHo1LVY5c0N',
+        entityId: 'ChgIpu2Dz5-V9sCEARoLL2cvMXJrYjYwZ2IQAQ',
+        pageContext: {
+            displayedCheckIn: 'Thu, Dec 31',
+            displayedCheckOut: 'Fri, Jan 1',
+            displayedAdults: 'Number of travelers. Current number of travelers is 2.',
+        },
+        otaRates: [
+            {
+                provider: 'Booking.com',
+                price: '$250',
+                otaUrl: '/travel/lodging/clk?pc=1&pcurl=https%3A%2F%2Fwww.booking.com%2F%3Fcheckin%3D2027-01-27%26checkout%3D2027-01-28',
+            },
+        ],
+    };
+    const domMismatch = extractEntityOtaRates(mismatchedSnapshot, {
+        checkInDate: '2026-12-31',
+        checkOutDate: '2027-01-01',
+        adults: 2,
+        currency: 'USD',
+        requireRateLinkDates: true,
+    });
+    assert.equal(domMismatch.dateVerified, false);
+    assert.equal(domMismatch.dateFailureReason, 'rate_link_date_mismatch');
+
+    const mergedMismatch = mergeExtractionResults({
+        mode: 'entity',
+        domItems: domMismatch,
+        dateContext: {
+            checkInDate: '2026-12-31',
+            checkOutDate: '2027-01-01',
+            adults: 2,
+            requireRateLinkDates: true,
+            displayedCheckIn: 'Thu, Dec 31',
+            displayedCheckOut: 'Fri, Jan 1',
+            displayedAdults: '2',
+        },
+    });
+    assert.equal(mergedMismatch.valid, false);
+    assert.equal(mergedMismatch.reason, 'rate_link_date_mismatch');
+    assert.equal(mergedMismatch.dateVerified, false);
+    assert.deepEqual(mergedMismatch.otaRates, []);
+
+    // Verify verifyRateLinkDates detects missing dates when requireRateLinkDates=true
+    assert.equal(
+        verifyRateLinkDates(
+            [{ provider: 'Booking.com', otaUrl: 'https://www.booking.com/hotel' }],
+            '2026-12-31',
+            '2027-01-01',
+            { requireRateLinkDates: true },
+        ).verified,
+        false,
+    );
+
+    // 3. List-page detection rejects results pages ("New York · 14,323 results") in entity mode
+    assert.equal(isResultsListHeading('New York · 14,323 results'), true);
+    assert.equal(isResultsListHeading('Hilton Garden Inn Queens/JFK Airport'), false);
+    const listDom = extractEntityOtaRates(
+        {
+            hotelName: 'New York · 14,323 results',
+            isListPage: true,
+            searchCardsCount: 15,
+            pageContext: {
+                displayedCheckIn: 'Thu, Dec 31',
+                displayedCheckOut: 'Fri, Jan 1',
+                displayedAdults: '2',
+            },
+            otaRates: [],
+        },
+        { checkInDate: '2026-12-31', checkOutDate: '2027-01-01', adults: 2, currency: 'USD' },
+    );
+    assert.equal(listDom.hotelName, null);
+    assert.equal(listDom.isListPage, true);
+    const mergedList = mergeExtractionResults({
+        mode: 'entity',
+        domItems: listDom,
+        dateContext: {
+            checkInDate: '2026-12-31',
+            checkOutDate: '2027-01-01',
+            adults: 2,
+            displayedCheckIn: 'Thu, Dec 31',
+            displayedCheckOut: 'Fri, Jan 1',
+            displayedAdults: '2',
+        },
+    });
+    assert.equal(mergedList.valid, false);
+    assert.equal(mergedList.reason, 'entity_list_page');
+
+    // 4. Provider filtering rejects room types and recomputes bestPrice strictly from real providers
+    assert.equal(isValidBookingProvider('1 queen bed'), false);
+    assert.equal(isValidBookingProvider('1 king bed'), false);
+    assert.equal(isValidBookingProvider('2 double beds'), false);
+    assert.equal(isValidBookingProvider('Deluxe King Room'), false);
+    assert.equal(isValidBookingProvider('Booking.com'), true);
+    assert.equal(isValidBookingProvider('Hilton Garden Inn Queens/JFK Airport'), true);
+
+    const filteredEntity = extractEntityOtaRates(
+        {
+            hotelName: 'Hilton Garden Inn Queens/JFK Airport',
+            detailAnchorHref: '/travel/search?q=Hilton%20Garden%20Inn&qs=MiZDaGdJcHUyRHo1LVY5c0N',
+            pageContext: {
+                displayedCheckIn: 'Thu, Dec 31',
+                displayedCheckOut: 'Fri, Jan 1',
+                displayedAdults: '2',
+            },
+            otaRates: [
+                {
+                    provider: '1 queen bed',
+                    price: '$180',
+                    otaUrl: '/travel/lodging/clk?pcurl=https%3A%2F%2Fwww.booking.com%2F%3Fcheckin%3D2026-12-31%26checkout%3D2027-01-01',
+                },
+                {
+                    provider: '1 king bed',
+                    price: '$190',
+                    otaUrl: '/travel/lodging/clk?pcurl=https%3A%2F%2Fwww.booking.com%2F%3Fcheckin%3D2026-12-31%26checkout%3D2027-01-01',
+                },
+                {
+                    provider: '2 double beds',
+                    price: '$195',
+                    otaUrl: '/travel/lodging/clk?pcurl=https%3A%2F%2Fwww.booking.com%2F%3Fcheckin%3D2026-12-31%26checkout%3D2027-01-01',
+                },
+                {
+                    provider: 'Traveluro',
+                    price: '$240',
+                    otaUrl: '/travel/lodging/clk?pcurl=https%3A%2F%2Fwww.traveluro.com%2F%3FcheckIn%3D2026-12-31%26checkOut%3D2027-01-01',
+                },
+                {
+                    provider: 'Booking.com',
+                    price: '$265',
+                    otaUrl: '/travel/lodging/clk?pcurl=https%3A%2F%2Fwww.booking.com%2F%3Fcheckin%3D2026-12-31%26checkout%3D2027-01-01',
+                },
+            ],
+        },
+        {
+            checkInDate: '2026-12-31',
+            checkOutDate: '2027-01-01',
+            adults: 2,
+            currency: 'USD',
+            requireRateLinkDates: true,
+        },
+    );
+    assert.equal(filteredEntity.dateVerified, true);
+    assert.equal(filteredEntity.otaRates.length, 2);
+    assert.deepEqual(filteredEntity.otaRates.map((r) => r.provider), ['Traveluro', 'Booking.com']);
+    assert.equal(filteredEntity.bestPrice, 240);
+});
+
+test('Search mode verifies price dates from ts= protobuf and rejects input-box-only verification', () => {
+    // Real ts= encoding 2027-01-06 -> 2027-01-07 (even if ?checkin= query param claims 2026-12-31)
+    const staleTsUrl = 'https://www.google.com/travel/search?q=New%20York%20hotels&qs=CAEyIkNoVUluZWVnM1lER3F2dGhHZ2t2YlM4d05ESjVOMm9RQVE4AEgA&checkin=2026-12-31&checkout=2027-01-01&ts=CAEaNRoXEhUKCS9tLzAyXzI4NjoITmV3IFlvcmsaGhIaEhQKBwjrDxABGAYSBwjrDxABGAcYATICEAAqBwoFOgNJTlI';
+    // Real ts= encoding 2026-12-31 -> 2027-01-01
+    const matchedTsUrl = 'https://www.google.com/travel/search?q=New%20York%20hotels&qs=CAEyIkNoVUluZWVnM1lER3F2dGhHZ2t2YlM4d05ESjVOMm9RQVE4AEgA&checkin=2026-12-31&checkout=2027-01-01&ts=CAESCgoCCAMKAggDEAAaNwoZEhUKCS9tLzAyXzI4NjoITmV3IFlvcmsaABIaEhQKBwjqDxAMGB8SBwjrDxABGAEYATICCAEqCQoFOgNVU0QaAA';
+
+    assert.deepEqual(extractDatesFromSearchTs(staleTsUrl), {
+        checkInDate: '2027-01-06',
+        checkOutDate: '2027-01-07',
+    });
+    assert.deepEqual(extractDatesFromSearchTs(matchedTsUrl), {
+        checkInDate: '2026-12-31',
+        checkOutDate: '2027-01-01',
+    });
+
+    // Stale ts= fails even if input boxes say Thu, Dec 31 / Fri, Jan 1
+    const staleRows = extractSearchResultsFromDom(
+        {
+            pageContext: {
+                displayedCheckIn: 'Thu, Dec 31',
+                displayedCheckOut: 'Fri, Jan 1',
+                displayedAdults: '2',
+            },
+            items: [{ name: 'The Plaza', url: staleTsUrl, priceText: '$3542' }],
+        },
+        { checkInDate: '2026-12-31', checkOutDate: '2027-01-01', adults: 2, requirePriceDates: true },
+    );
+    assert.equal(staleRows[0].dateVerified, false);
+
+    const rejectedMismatch = mergeExtractionResults({
+        mode: 'search',
+        domItems: staleRows,
+        dateContext: {
+            checkInDate: '2026-12-31',
+            checkOutDate: '2027-01-01',
+            adults: 2,
+            requirePriceDates: true,
+            displayedCheckIn: 'Thu, Dec 31',
+            displayedCheckOut: 'Fri, Jan 1',
+            displayedAdults: '2',
+        },
+    });
+    assert.equal(rejectedMismatch.valid, false);
+    assert.equal(rejectedMismatch.reason, 'search_price_date_mismatch');
+    assert.deepEqual(rejectedMismatch.items, []);
+
+    // Input box matching alone without ts= price dates fails when requirePriceDates=true
+    assert.equal(
+        verifySearchPriceDates([{ name: 'The Plaza', url: 'https://www.google.com/travel/hotels/entity/ChUI1234567890' }], '2026-12-31', '2027-01-01', { requirePriceDates: true }).reason,
+        'missing_search_price_dates',
+    );
+
+    // Matching ts= succeeds
+    const validRows = extractSearchResultsFromDom(
+        {
+            pageContext: {
+                displayedCheckIn: 'Thu, Dec 31',
+                displayedCheckOut: 'Fri, Jan 1',
+                displayedAdults: '2',
+            },
+            items: [{ name: 'The Plaza', url: matchedTsUrl, priceText: '$3542' }],
+        },
+        { checkInDate: '2026-12-31', checkOutDate: '2027-01-01', adults: 2, requirePriceDates: true },
+    );
+    assert.equal(validRows[0].dateVerified, true);
 });

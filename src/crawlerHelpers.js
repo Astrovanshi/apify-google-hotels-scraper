@@ -289,6 +289,7 @@ export function createRunInfoTracker(validatedInput, startedAt = new Date().toIS
     const startMs = Date.parse(startedAt) || Date.now();
     const proxyTiersUsed = new Set();
     const failures = [];
+    const attemptLogs = [];
 
     const stats = {
         totalTargets: validatedInput
@@ -385,6 +386,34 @@ export function createRunInfoTracker(validatedInput, startedAt = new Date().toIS
         },
 
         /**
+         * Logs any failed attempt (datacenter or residential) for diagnostics in RUN_INFO.
+         *
+         * @param {{
+         *   mode: string,
+         *   target: string,
+         *   reason: string,
+         *   proxyTier?: { useResidential?: boolean, reason?: string } | null,
+         *   willRetryResidential?: boolean,
+         * }} params
+         */
+        recordAttemptFailure({
+            mode,
+            target,
+            reason,
+            proxyTier = null,
+            willRetryResidential = false,
+        }) {
+            attemptLogs.push({
+                mode,
+                target,
+                tier: proxyTier?.useResidential ? 'RESIDENTIAL' : 'DATACENTER',
+                reason,
+                willRetryResidential,
+                timestamp: new Date().toISOString(),
+            });
+        },
+
+        /**
          * @param {unknown} err
          */
         recordFatalError(err) {
@@ -427,6 +456,7 @@ export function createRunInfoTracker(validatedInput, startedAt = new Date().toIS
                 proxyTiersUsed: [...proxyTiersUsed],
                 eventChargeLimitReached,
                 fatalError,
+                attemptLogs,
                 failures,
             };
         },

@@ -6,6 +6,8 @@ import {
     detectPageBlock,
     extractEntityOtaRates,
     extractSearchResultsFromDom,
+    isResultsListHeading,
+    isValidBookingProvider,
     mergeExtractionResults,
     parseBatchexecutePayloads,
     verifyStayContext,
@@ -21,12 +23,56 @@ import {
 } from './crawlerHelpers.js';
 
 /**
+ * Logs every failed attempt (including both datacenter and residential retries) consistently.
+ *
+ * @param {Record<string, any> | undefined} log
+ * @param {{ mode: string, target: string, proxyTier?: { useResidential?: boolean } | null, reason: string, willRetry: boolean }} details
+ */
+function logAttemptFailure(log, { mode, target, proxyTier, reason, willRetry }) {
+    const tierLabel = proxyTier?.useResidential ? 'RESIDENTIAL' : 'DATACENTER';
+    const actionText = willRetry ? 'queuing RESIDENTIAL retry' : 'marking target FAILED (no push/charge)';
+    const message = `[${tierLabel} FAIL] mode=${mode} target="${target}" reason=${reason}; ${actionText}.`;
+    if (typeof log?.warning === 'function') {
+        log.warning(message);
+    } else if (typeof log?.warn === 'function') {
+        log.warn(message);
+    } else if (typeof log?.info === 'function') {
+        log.info(message);
+    } else {
+        console.warn(message);
+    }
+}
+
+/**
+ * Generates candidate date substrings that appear inside partner OTA booking URLs (`pcurl`)
+ * so Playwright can wait for live OTA links to refresh after Date Picker changes.
+ *
+ * @param {string} isoDate
+ * @returns {string[]}
+ */
+function buildExpectedDateNeedles(isoDate) {
+    if (typeof isoDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) {
+        return [];
+    }
+    const [yyyy, mm, dd] = isoDate.split('-');
+    return [
+        isoDate,
+        `${yyyy}${mm}${dd}`,
+        `${mm}/${dd}/${yyyy}`,
+        `${dd}/${mm}/${yyyy}`,
+        `${mm}${dd}${yyyy}`,
+        `${dd}%2F${mm}%2F${yyyy}`,
+        `${mm}%2F${dd}%2F${yyyy}`,
+    ];
+}
+
+/**
  * Attempts bounded UI synchronization on live Google Hotels for Check-in, Check-out,
  * Travelers, and Currency when URL query params were ignored by Google's SPA.
- * Never throws on missing controls; downstream `verifyStayContext()` enforces fail-closed safety.
+ * Never throws on missing controls; downstream `verifyStayContext()` and `verifyRateLinkDates()` enforce fail-closed safety.
  *
  * @param {import('playwright').Page} page
- * @param {{ checkInDate: string, checkOutDate: string, adults: number, currency: string }} userData
+ * @param {{ mode: 'search' | 'entity', checkInDate: string, checkOutDate: string, adults: number, currency: string }} userData
  * @param {Record<string, any>} [log]
  */
 async function syncGoogleHotelsUi(page, userData, log) {
@@ -76,11 +122,25 @@ async function syncGoogleHotelsUi(page, userData, log) {
                             await targetDay.click({ timeout: 3000 });
                             return true;
                         }
-                        const nextBtn = page.locator('[role="dialog"]:visible button[aria-label="Next"]:visible, [role="dialog"]:visible button[aria-label*="Next month" i]:visible').last();
-                        if (await nextBtn.count() === 0) {
+
+                        const minVisibleIso = await page.evaluate(() => {
+                            const visibleDays = [...document.querySelectorAll('[role="dialog"] [data-iso]')]
+                                .filter((el) => el.offsetParent !== null)
+                                .map((el) => el.getAttribute('data-iso'))
+                                .filter(Boolean)
+                                .sort();
+                            return visibleDays[0] || null;
+                        }).catch(() => null);
+
+                        const needPrev = Boolean(minVisibleIso && isoDate < minVisibleIso);
+                        const navBtn = needPrev
+                            ? page.locator('[role="dialog"]:visible button[aria-label="Previous"]:visible, [role="dialog"]:visible button[aria-label*="Previous month" i]:visible').first()
+                            : page.locator('[role="dialog"]:visible button[aria-label="Next"]:visible, [role="dialog"]:visible button[aria-label*="Next month" i]:visible').last();
+
+                        if (await navBtn.count() === 0) {
                             break;
                         }
-                        await nextBtn.click({ timeout: 2000 });
+                        await navBtn.click({ timeout: 2000 });
                         await page.waitForTimeout?.(250);
                     }
                     return false;
@@ -97,7 +157,69 @@ async function syncGoogleHotelsUi(page, userData, log) {
                         await doneBtn.click({ timeout: 3000 });
                     }
                     await page.waitForLoadState?.('networkidle', { timeout: 6000 }).catch(() => {});
-                    await page.waitForTimeout?.(1200);
+                    await page.waitForTimeout?.(1000);
+
+                    if (userData.mode === 'entity') {
+                        const needles = buildExpectedDateNeedles(userData.checkInDate);
+                        await page.waitForFunction?.(
+                            (expectedNeedles) => {
+                                const links = [...document.querySelectorAll('a[href^="/travel/lodging/clk"]')];
+                                if (links.length === 0) {
+                                    return false;
+                                }
+                                return links.some((a) => {
+                                    const rawHref = a.getAttribute('href') || '';
+                                    let decoded = rawHref;
+                                    try {
+                                        decoded = decodeURIComponent(rawHref);
+                                    } catch {
+                                        // keep rawHref
+                                    }
+                                    return expectedNeedles.some((needle) => rawHref.includes(needle) || decoded.includes(needle));
+                                });
+                            },
+                            needles,
+                            { timeout: 6000 },
+                        ).catch(() => {});
+                    } else if (userData.mode === 'search') {
+                        const [iy, im, id] = userData.checkInDate.split('-').map(Number);
+                        const [oy, om, od] = userData.checkOutDate.split('-').map(Number);
+                        const sigBytes = [
+                            0x0a, 0x07, 0x08, (iy & 0x7f) | 0x80, iy >> 7, 0x10, im, 0x18, id,
+                            0x12, 0x07, 0x08, (oy & 0x7f) | 0x80, oy >> 7, 0x10, om, 0x18, od,
+                        ];
+                        await page.waitForFunction?.(
+                            (expectedSig) => {
+                                const links = [...document.querySelectorAll('a[href*="/travel/search?"][href*="ts="]')];
+                                return links.some((a) => {
+                                    try {
+                                        const ts = new URL(a.getAttribute('href') || '', 'https://www.google.com').searchParams.get('ts');
+                                        if (!ts) {
+                                            return false;
+                                        }
+                                        const bin = atob(ts.replace(/-/g, '+').replace(/_/g, '/'));
+                                        for (let i = 0; i <= bin.length - expectedSig.length; i += 1) {
+                                            let match = true;
+                                            for (let j = 0; j < expectedSig.length; j += 1) {
+                                                if (bin.charCodeAt(i + j) !== expectedSig[j]) {
+                                                    match = false;
+                                                    break;
+                                                }
+                                            }
+                                            if (match) {
+                                                return true;
+                                            }
+                                        }
+                                    } catch {
+                                        return false;
+                                    }
+                                    return false;
+                                });
+                            },
+                            sigBytes,
+                            { timeout: 6000 },
+                        ).catch(() => {});
+                    }
                 } else {
                     await page.keyboard?.press?.('Escape').catch(() => {});
                 }
@@ -190,7 +312,10 @@ async function syncGoogleHotelsUi(page, userData, log) {
                             { timeout: 6000 },
                         ).catch(() => {});
                         await page.waitForLoadState?.('networkidle', { timeout: 6000 }).catch(() => {});
-                        await page.waitForTimeout?.(1500);
+                        await page.waitForTimeout?.(2000);
+                        if (userData.mode === 'search') {
+                            await page.locator('a[href*="/travel/search?"][href*="qs="][aria-label]').first().waitFor({ state: 'attached', timeout: 6000 }).catch(() => {});
+                        }
                     } else {
                         await page.keyboard?.press?.('Escape').catch(() => {});
                     }
@@ -315,11 +440,30 @@ async function collectDomSnapshot(page, mode) {
         }
 
         // Entity mode: collect outbound OTA offer rows from /travel/lodging/clk (excluding /aclk nearby hotel ads).
-        const hotelName = [...document.querySelectorAll('h1, [role="heading"][aria-level="1"]')]
-            .map(cleanText)
-            .find((t) => Boolean(t) && !/\b\d[\d,]*\s+results?\b/i.test(t)) || null;
+        const allHeadings = [...document.querySelectorAll('h1, [role="heading"][aria-level="1"]')].map(cleanText).filter(Boolean);
+        const sawResultsHeading = allHeadings.some((t) => /\b\d[\d,]*\s+results?\b/i.test(t));
+        const hotelName = allHeadings.find((t) => !/\b\d[\d,]*\s+results?\b/i.test(t) && !/^(?:Where to stay|Search for accommodations)\b/i.test(t)) || null;
         const entityMatch = window.location.pathname.match(/\/travel\/hotels\/entity\/(Ch[A-Za-z0-9_-]{4,})/);
         const entityId = entityMatch ? entityMatch[1] : null;
+        const detailAnchorHref = document.querySelector('a[aria-label^="Open "][aria-label*="in a new tab" i][href*="qs="]')?.getAttribute('href') || null;
+
+        const searchCandidates = [];
+        const seenCand = new Set();
+        for (const candAnchor of document.querySelectorAll('a[href*="/travel/search?"][href*="qs="][aria-label]')) {
+            const aria = (candAnchor.getAttribute('aria-label') || '').trim();
+            if (!aria || /^(?:Prices starting|View prices|Photos for|Open |\d(?:\.\d)? out of 5|Amenities)/i.test(aria)) {
+                continue;
+            }
+            const candHref = candAnchor.getAttribute('href') || '';
+            if (!candHref || seenCand.has(aria.toLowerCase())) {
+                continue;
+            }
+            seenCand.add(aria.toLowerCase());
+            searchCandidates.push({ name: aria, href: candHref });
+            if (searchCandidates.length >= 10) {
+                break;
+            }
+        }
 
         const byOfferKey = new Map();
         const offerNodes = document.querySelectorAll(
@@ -344,6 +488,8 @@ async function collectDomSnapshot(page, mode) {
             return out;
         };
 
+        const nonProviderRe = /^(?:Official Site|Official Website|Total per night|Nightly price.*|Stay total.*|Visit site|Get price|Book now|View prices?|More options|Free cancellation|Breakfast included|Non-?refundable|Refundable|,|·)$|\b\d+\s+(?:king|queen|double|twin|full|single|sofa|bunk)\s+beds?\b|^(?:(?:standard|deluxe|classic|superior|executive|luxury|accessible|junior|presidential|compact|economy|comfort|family|studio|business)\s+){0,2}(?:king|queen|double|twin|single|studio|guest|deluxe|standard)?\s*(?:room|suite|bed|beds|villa|apartment|loft)s?(?:\s*[-–—,(].*)?$/i;
+
         for (const node of offerNodes) {
             const href = node.getAttribute('href') || node.querySelector('a')?.getAttribute('href') || null;
             if (href && /^\/aclk\b/i.test(href)) {
@@ -355,25 +501,29 @@ async function collectDomSnapshot(page, mode) {
             const leafTexts = getLeafTexts(node);
 
             const firstNonPriceLeaf = leafTexts.find(
-                (t) => !/^(?:Official Site|Total per night|Nightly price.*|Stay total.*|Visit site|Get price|,|·)$/i.test(t)
-                    && !/(?:US\$|CA\$|AU\$|C\$|A\$|[$€£₹¥])\s*\d/.test(t),
+                (t) => !nonProviderRe.test(t)
+                    && !/(?:US\$|CA\$|AU\$|C\$|A\$|[$€£₹¥])\s*\d/.test(t)
+                    && !/^[\d\s.,$€£₹¥+-]+$/.test(t),
             );
 
             const provider = (
                 node.getAttribute('data-provider')
                 || firstNonPriceLeaf
-                || node.getAttribute('aria-label')
                 || ''
             ).trim();
 
+            if (!provider || nonProviderRe.test(provider)) {
+                continue;
+            }
+
             const priceSourceText = leafTexts.length > 0 ? leafTexts.join(' ') : rowText;
-            const allPrices = [...priceSourceText.matchAll(/(?:US\$|CA\$|AU\$|C\$|A\$|[$€£₹¥])\s*\d[\d,.]*/g)].map((m) => m[0]);
+            const allPrices = [...priceSourceText.matchAll(/(?:US\$|CA\$|AU\$|C\$|A\$|[$€£₹¥])\s*\d[\d,.]*(?:\s*(?:Cr|L|K))?\b/gi)].map((m) => m[0]);
             const uniquePrices = [...new Set(allPrices)];
             const isOfficial = node.getAttribute('data-official') === 'true'
                 || leafTexts.some((t) => /\bofficial\s*(?:site|website)?\b/i.test(t))
                 || /\bofficial\s*(?:site|website)?\b/i.test(rowText);
 
-            if (provider && uniquePrices.length > 0) {
+            if (uniquePrices.length > 0) {
                 const candidate = {
                     provider,
                     price: uniquePrices[0],
@@ -389,7 +539,20 @@ async function collectDomSnapshot(page, mode) {
             }
         }
 
-        return { hotelName, entityId, pageContext, otaRates: [...byOfferKey.values()] };
+        const otaRates = [...byOfferKey.values()];
+        const isListPage = otaRates.length === 0 && (searchCandidates.length > 0 || sawResultsHeading);
+
+        return {
+            url: window.location.href,
+            hotelName,
+            entityId,
+            detailAnchorHref,
+            isListPage,
+            searchCardsCount: searchCandidates.length,
+            searchCandidates,
+            pageContext,
+            otaRates,
+        };
     }, mode);
 }
 
@@ -497,9 +660,22 @@ export async function runActor(deps = {}) {
                         if (blockCheck.blocked) {
                             const fallback = shouldFallbackToResidential({ userData });
                             runTracker.recordBlock({ willRetryResidential: fallback.retry });
+                            runTracker.recordAttemptFailure({
+                                mode: userData.mode,
+                                target: userData.target,
+                                reason: blockCheck.reason || 'blocked',
+                                proxyTier: userData.proxyTier,
+                                willRetryResidential: fallback.retry,
+                            });
+                            logAttemptFailure(log, {
+                                mode: userData.mode,
+                                target: userData.target,
+                                proxyTier: userData.proxyTier,
+                                reason: blockCheck.reason || 'blocked',
+                                willRetry: fallback.retry,
+                            });
 
                             if (fallback.retry) {
-                                log?.info?.(`Blocked on datacenter (${blockCheck.reason}); queuing RESIDENTIAL retry for "${userData.target}".`);
                                 residentialRetryQueue.push(buildResidentialRetryRequest(request, fallback.nextTier));
                                 return;
                             }
@@ -528,8 +704,43 @@ export async function runActor(deps = {}) {
                             await page.locator(resultSelector).first().waitFor({ state: 'attached', timeout: 8000 }).catch(() => {});
                         }
 
-                        const domSnapshot = await collectDomSnapshot(page, userData.mode);
+                        let domSnapshot = await collectDomSnapshot(page, userData.mode);
+
+                        // In entity mode, if Google returned a search results list and we have an exact hotel name match
+                        // (multi-word specific hotel name, NOT an ambiguous brand like "hilton"), navigate to its detail view.
+                        if (
+                            userData.mode === 'entity'
+                            && domSnapshot?.isListPage
+                            && typeof page.goto === 'function'
+                            && Array.isArray(domSnapshot.searchCandidates)
+                        ) {
+                            const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+                            const targetNorm = norm(userData.target);
+                            const isSpecificName = targetNorm.split(' ').length >= 2;
+                            const exactCand = isSpecificName
+                                ? domSnapshot.searchCandidates.find((c) => norm(c.name) === targetNorm)
+                                : null;
+                            const resolvedId = exactCand ? decodeEntityIdFromQs(exactCand.href) : null;
+                            if (resolvedId) {
+                                capturedPayloads.length = 0;
+                                const detailUrl = `https://www.google.com/travel/hotels/entity/${encodeURIComponent(resolvedId)}?checkin=${userData.checkInDate}&checkout=${userData.checkOutDate}&adults=${userData.adults}&curr=${userData.currency}&hl=en`;
+                                await page.goto(detailUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+                                await page.waitForLoadState?.('networkidle', { timeout: 6000 }).catch(() => {});
+                                const preDetailSyncCount = capturedPayloads.length;
+                                const detailSync = await syncGoogleHotelsUi(page, userData, log);
+                                if (detailSync?.changed && preDetailSyncCount > 0) {
+                                    capturedPayloads.splice(0, preDetailSyncCount);
+                                }
+                                await page.locator?.('a[href^="/travel/lodging/clk"], a[href^="/travel/clk"]').first().waitFor({ state: 'attached', timeout: 8000 }).catch(() => {});
+                                domSnapshot = await collectDomSnapshot(page, 'entity');
+                                if (domSnapshot && !domSnapshot.entityId) {
+                                    domSnapshot.entityId = resolvedId;
+                                }
+                            }
+                        }
+
                         const rpcParsed = parseBatchexecutePayloads(capturedPayloads);
+                        const requireBrowserPriceDates = typeof page.locator === 'function';
 
                         const domParsed = userData.mode === 'search'
                             ? extractSearchResultsFromDom(domSnapshot, {
@@ -538,12 +749,14 @@ export async function runActor(deps = {}) {
                                 checkOutDate: userData.checkOutDate,
                                 adults: userData.adults,
                                 currency: userData.currency,
+                                requirePriceDates: requireBrowserPriceDates,
                             })
                             : extractEntityOtaRates(domSnapshot, {
                                 checkInDate: userData.checkInDate,
                                 checkOutDate: userData.checkOutDate,
                                 adults: userData.adults,
                                 currency: userData.currency,
+                                requireRateLinkDates: requireBrowserPriceDates,
                             });
 
                         const merged = mergeExtractionResults({
@@ -555,6 +768,8 @@ export async function runActor(deps = {}) {
                                 checkInDate: userData.checkInDate,
                                 checkOutDate: userData.checkOutDate,
                                 adults: userData.adults,
+                                requireRateLinkDates: requireBrowserPriceDates,
+                                requirePriceDates: requireBrowserPriceDates,
                                 displayedCheckIn: domSnapshot?.pageContext?.displayedCheckIn,
                                 displayedCheckOut: domSnapshot?.pageContext?.displayedCheckOut,
                                 displayedAdults: domSnapshot?.pageContext?.displayedAdults,
@@ -562,8 +777,27 @@ export async function runActor(deps = {}) {
                         });
 
                         if (!merged.valid) {
-                            const isDateFailure = merged.reason === 'unverified_dates';
+                            const isDateFailure = merged.reason === 'unverified_dates'
+                                || merged.reason === 'rate_link_date_mismatch'
+                                || merged.reason === 'missing_rate_link_dates'
+                                || merged.reason === 'search_price_date_mismatch'
+                                || merged.reason === 'missing_search_price_dates';
                             const fallback = shouldFallbackToResidential({ userData });
+
+                            runTracker.recordAttemptFailure({
+                                mode: userData.mode,
+                                target: userData.target,
+                                reason: merged.reason || 'invalid_extraction',
+                                proxyTier: userData.proxyTier,
+                                willRetryResidential: fallback.retry,
+                            });
+                            logAttemptFailure(log, {
+                                mode: userData.mode,
+                                target: userData.target,
+                                proxyTier: userData.proxyTier,
+                                reason: merged.reason || 'invalid_extraction',
+                                willRetry: fallback.retry,
+                            });
 
                             if (fallback.retry) {
                                 runTracker.recordBlock({
@@ -571,7 +805,6 @@ export async function runActor(deps = {}) {
                                     willRetryResidential: true,
                                     unverifiedDates: isDateFailure,
                                 });
-                                log?.info?.(`Invalid extraction (${merged.reason}); queuing RESIDENTIAL retry for "${userData.target}".`);
                                 residentialRetryQueue.push(buildResidentialRetryRequest(request, fallback.nextTier));
                                 return;
                             }
@@ -595,6 +828,20 @@ export async function runActor(deps = {}) {
                         });
 
                         if (!chargeDecision.shouldCharge) {
+                            runTracker.recordAttemptFailure({
+                                mode: userData.mode,
+                                target: userData.target,
+                                reason: chargeDecision.reason || 'no_items_to_push',
+                                proxyTier: userData.proxyTier,
+                                willRetryResidential: false,
+                            });
+                            logAttemptFailure(log, {
+                                mode: userData.mode,
+                                target: userData.target,
+                                proxyTier: userData.proxyTier,
+                                reason: chargeDecision.reason || 'no_items_to_push',
+                                willRetry: false,
+                            });
                             runTracker.recordFailure({
                                 mode: userData.mode,
                                 target: userData.target,
@@ -630,9 +877,24 @@ export async function runActor(deps = {}) {
                         payloadsByKey.delete(request.uniqueKey);
                     }
                 },
-                failedRequestHandler: async ({ request, error }) => {
+                failedRequestHandler: async ({ request, error, log }) => {
                     const { userData } = request;
+                    const errReason = error?.message || 'navigation_failed';
                     const fallback = shouldFallbackToResidential({ userData });
+                    runTracker.recordAttemptFailure({
+                        mode: userData.mode,
+                        target: userData.target,
+                        reason: errReason,
+                        proxyTier: userData.proxyTier,
+                        willRetryResidential: fallback.retry,
+                    });
+                    logAttemptFailure(log, {
+                        mode: userData.mode,
+                        target: userData.target,
+                        proxyTier: userData.proxyTier,
+                        reason: errReason,
+                        willRetry: fallback.retry,
+                    });
                     if (fallback.retry) {
                         runTracker.recordBlock({ willRetryResidential: true });
                         residentialRetryQueue.push(buildResidentialRetryRequest(request, fallback.nextTier));
@@ -641,7 +903,7 @@ export async function runActor(deps = {}) {
                     runTracker.recordFailure({
                         mode: userData.mode,
                         target: userData.target,
-                        reason: error?.message || 'navigation_failed',
+                        reason: errReason,
                         proxyTier: userData.proxyTier,
                         retriedWithResidential: Boolean(userData.isBlockedRetry),
                     });

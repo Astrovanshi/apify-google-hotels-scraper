@@ -376,4 +376,69 @@ test('runActor wires datacenter->residential fallback, zero-charge on block/unve
     assert.equal(s3.charges.length, 0);
     assert.equal(s3.kvs.get('RUN_INFO').status, 'FAILED');
     assert.match(s3.kvs.get('RUN_INFO').fatalError, /checkOutDate/);
+
+    // Scenario 4: Entity landing on list page ("hilton") retries on RESIDENTIAL, logs BOTH failure attempts, pushes/charges 0
+    const loggedWarnings = [];
+    const h4 = createMockHarness(
+        {
+            entities: ['hilton'],
+            checkInDate: '2026-12-31',
+            checkOutDate: '2027-01-01',
+            adults: 2,
+            proxyCountry: 'US',
+            enableResidentialFallback: true,
+        },
+        {
+            getPageState: (req) => ({
+                status: 200,
+                url: req.url,
+                html: '<html><body>New York · 14,323 results Hilton Garden Inn</body></html>',
+                bodyText: 'New York · 14,323 results Hilton Garden Inn',
+                domSnapshot: {
+                    hotelName: 'New York · 14,323 results',
+                    isListPage: true,
+                    searchCardsCount: 10,
+                    pageContext: {
+                        displayedCheckIn: 'Thu, Dec 31',
+                        displayedCheckOut: 'Fri, Jan 1',
+                        displayedAdults: '2',
+                    },
+                    otaRates: [],
+                },
+            }),
+        },
+    );
+
+    const origWarn = MockPlaywrightCrawlerWithLog(h4, loggedWarnings);
+    await runActor({ Actor: h4.mockActor, PlaywrightCrawler: origWarn });
+    const s4 = h4.getState();
+    assert.equal(s4.pushedItems.length, 0);
+    assert.equal(s4.charges.length, 0);
+    const runInfo4 = s4.kvs.get('RUN_INFO');
+    assert.equal(runInfo4.status, 'FAILED');
+    assert.equal(runInfo4.attemptLogs.length, 2);
+    assert.equal(runInfo4.attemptLogs[0].tier, 'DATACENTER');
+    assert.equal(runInfo4.attemptLogs[0].reason, 'entity_list_page');
+    assert.equal(runInfo4.attemptLogs[1].tier, 'RESIDENTIAL');
+    assert.equal(runInfo4.attemptLogs[1].reason, 'entity_list_page');
+    assert.equal(loggedWarnings.length, 2);
+    assert.match(loggedWarnings[0], /DATACENTER FAIL.*entity_list_page/);
+    assert.match(loggedWarnings[1], /RESIDENTIAL FAIL.*entity_list_page/);
 });
+
+function MockPlaywrightCrawlerWithLog(harness, loggedWarnings) {
+    const Base = harness.MockPlaywrightCrawler;
+    return class extends Base {
+        async run(reqs) {
+            const origHandler = this.opts.requestHandler;
+            this.opts.requestHandler = async (ctx) => origHandler({
+                ...ctx,
+                log: {
+                    info: () => {},
+                    warning: (msg) => loggedWarnings.push(msg),
+                },
+            });
+            return super.run(reqs);
+        }
+    };
+}

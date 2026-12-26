@@ -296,6 +296,472 @@ function normalizeHotelUrl(rawUrl) {
     }
 }
 
+const NON_PROVIDER_PATTERNS = [
+    /\b\d+\s+(?:king|queen|double|twin|full|single|sofa|bunk)\s+beds?\b/i,
+    /^(?:king|queen|double|twin|full|single)\s+beds?$/i,
+    /^(?:(?:standard|deluxe|classic|superior|executive|luxury|accessible|junior|presidential|compact|economy|comfort|family|studio|business)\s+){0,2}(?:king|queen|double|twin|single|studio|guest|deluxe|standard)?\s*(?:room|suite|bed|beds|villa|apartment|loft)s?(?:\s*[-–—,(].*)?$/i,
+    /^(?:free cancellation|breakfast included|non-?refundable|refundable|pay at property|pay later|no prepayment|no credit card|visit site|get price|book now|view prices?|more options|official site|official website|total per night|nightly price.*|stay total.*)$/i,
+    /^[\d\s.,$€£₹¥+-]+$/,
+];
+
+/**
+ * Checks whether a candidate provider label represents a real booking provider (OTA or official hotel)
+ * rather than a room type (e.g. "1 queen bed", "2 double beds"), amenity, or UI action label.
+ *
+ * @param {unknown} provider
+ * @returns {boolean}
+ */
+export function isValidBookingProvider(provider) {
+    if (typeof provider !== 'string') {
+        return false;
+    }
+    const trimmed = provider.trim();
+    if (trimmed.length < 2) {
+        return false;
+    }
+    return !NON_PROVIDER_PATTERNS.some((re) => re.test(trimmed));
+}
+
+/**
+ * Checks whether a heading looks like a search-results count header (e.g. "New York · 14,323 results").
+ *
+ * @param {unknown} text
+ * @returns {boolean}
+ */
+export function isResultsListHeading(text) {
+    if (typeof text !== 'string') {
+        return false;
+    }
+    const trimmed = text.trim();
+    return /\b\d[\d,]*\s+results?\b/i.test(trimmed)
+        || /^(?:Where to stay|Search for accommodations)\b/i.test(trimmed);
+}
+
+/**
+ * Adds a whole number of days to an ISO YYYY-MM-DD string in UTC.
+ *
+ * @param {string} isoDate
+ * @param {number} days
+ * @returns {string | null}
+ */
+function addDaysIso(isoDate, days) {
+    if (!ISO_DATE_RE.test(isoDate) || !Number.isInteger(days) || days < 1 || days > 365) {
+        return null;
+    }
+    const [y, m, d] = isoDate.split('-').map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d + days));
+    if (Number.isNaN(dt.getTime())) {
+        return null;
+    }
+    return dt.toISOString().slice(0, 10);
+}
+
+/**
+ * Validates and formats year/month/day integers as canonical YYYY-MM-DD.
+ *
+ * @param {number} year
+ * @param {number} month
+ * @param {number} day
+ * @returns {string | null}
+ */
+function toValidIsoDate(year, month, day) {
+    if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) {
+        return null;
+    }
+    if (year < 2000 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) {
+        return null;
+    }
+    const dt = new Date(Date.UTC(year, month - 1, day));
+    if (dt.getUTCFullYear() !== year || dt.getUTCMonth() !== month - 1 || dt.getUTCDate() !== day) {
+        return null;
+    }
+    return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+/**
+ * Parses a date parameter string according to explicit param semantics.
+ *
+ * @param {string} value
+ * @param {'auto' | 'mdy' | 'dmy'} [slashOrder='auto']
+ * @returns {string | null}
+ */
+function parseUrlDateParam(value, slashOrder = 'auto') {
+    if (typeof value !== 'string') {
+        return null;
+    }
+    const trimmed = value.trim();
+    if (!trimmed) {
+        return null;
+    }
+
+    const isoMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+    if (isoMatch) {
+        return toValidIsoDate(Number(isoMatch[1]), Number(isoMatch[2]), Number(isoMatch[3]));
+    }
+
+    const ymdCompact = /^(20\d{2})(\d{2})(\d{2})$/.exec(trimmed);
+    if (ymdCompact) {
+        return toValidIsoDate(Number(ymdCompact[1]), Number(ymdCompact[2]), Number(ymdCompact[3]));
+    }
+
+    const mdyCompact = /^(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(20\d{2})$/.exec(trimmed);
+    if (mdyCompact) {
+        return toValidIsoDate(Number(mdyCompact[3]), Number(mdyCompact[1]), Number(mdyCompact[2]));
+    }
+
+    const slashMatch = /^(\d{1,2})\/(\d{1,2})\/(20\d{2})$/.exec(trimmed);
+    if (slashMatch) {
+        const a = Number(slashMatch[1]);
+        const b = Number(slashMatch[2]);
+        const year = Number(slashMatch[3]);
+        if (slashOrder === 'dmy') {
+            return toValidIsoDate(year, b, a);
+        }
+        return toValidIsoDate(year, a, b);
+    }
+
+    return null;
+}
+
+/**
+ * Extracts check-in and check-out ISO dates from a Google Hotels `/travel/lodging/clk` URL
+ * (by unwrapping `pcurl`, `adurl`, `url`, or direct partner query/path params).
+ *
+ * @param {unknown} otaUrl
+ * @returns {{ checkInDate: string | null, checkOutDate: string | null }}
+ */
+export function extractDatesFromOtaUrl(otaUrl) {
+    if (typeof otaUrl !== 'string' || otaUrl.trim() === '') {
+        return { checkInDate: null, checkOutDate: null };
+    }
+
+    let currentUrlStr = otaUrl.trim();
+    const visitedUrls = [currentUrlStr];
+
+    for (let depth = 0; depth < 3; depth += 1) {
+        try {
+            const parsed = new URL(currentUrlStr, 'https://www.google.com');
+            const wrapped = parsed.searchParams.get('pcurl')
+                ?? parsed.searchParams.get('adurl')
+                ?? parsed.searchParams.get('url')
+                ?? parsed.searchParams.get('u');
+            if (!wrapped || !/^https?:\/\//i.test(wrapped)) {
+                break;
+            }
+            currentUrlStr = wrapped;
+            visitedUrls.unshift(currentUrlStr);
+        } catch {
+            break;
+        }
+    }
+
+    for (const candidateStr of visitedUrls) {
+        let parsed;
+        try {
+            parsed = new URL(candidateStr, 'https://www.google.com');
+        } catch {
+            continue;
+        }
+        const sp = parsed.searchParams;
+
+        let checkInDate = null;
+        let checkOutDate = null;
+
+        for (const key of ['check_in', 'checkIn', 'checkin', 'check-in', 'startDate', 'ci', 'begin', 'arrival']) {
+            const val = sp.get(key);
+            const dt = val ? parseUrlDateParam(val) : null;
+            if (dt) {
+                checkInDate = dt;
+                break;
+            }
+        }
+        if (!checkInDate && sp.get('datein')) {
+            checkInDate = parseUrlDateParam(sp.get('datein'), 'mdy');
+        }
+        if (!checkInDate && sp.get('fecha_entrada')) {
+            checkInDate = parseUrlDateParam(sp.get('fecha_entrada'), 'dmy');
+        }
+
+        for (const key of ['check_out', 'checkOut', 'checkout', 'check-out', 'endDate', 'co', 'end']) {
+            const val = sp.get(key);
+            const dt = val ? parseUrlDateParam(val) : null;
+            if (dt) {
+                checkOutDate = dt;
+                break;
+            }
+        }
+        if (!checkOutDate && sp.get('dateout')) {
+            checkOutDate = parseUrlDateParam(sp.get('dateout'), 'mdy');
+        }
+        if (!checkOutDate && sp.get('fecha_salida')) {
+            checkOutDate = parseUrlDateParam(sp.get('fecha_salida'), 'dmy');
+        }
+
+        // Split Year/Month/Day params (e.g., Agoda CkInYear/CkInMonth/CkInDay, müv AI checkinYear/Month/Day)
+        if (!checkInDate && sp.get('CkInYear') && sp.get('CkInMonth') && sp.get('CkInDay')) {
+            checkInDate = toValidIsoDate(Number(sp.get('CkInYear')), Number(sp.get('CkInMonth')), Number(sp.get('CkInDay')));
+        }
+        if (!checkOutDate && sp.get('CkOutYear') && sp.get('CkOutMonth') && sp.get('CkOutDay')) {
+            checkOutDate = toValidIsoDate(Number(sp.get('CkOutYear')), Number(sp.get('CkOutMonth')), Number(sp.get('CkOutDay')));
+        }
+        if (!checkInDate && sp.get('checkinYear') && sp.get('checkinMonth') && sp.get('checkinDay')) {
+            checkInDate = toValidIsoDate(Number(sp.get('checkinYear')), Number(sp.get('checkinMonth')), Number(sp.get('checkinDay')));
+        }
+        if (!checkOutDate && sp.get('checkoutYear') && sp.get('checkoutMonth') && sp.get('checkoutDay')) {
+            checkOutDate = toValidIsoDate(Number(sp.get('checkoutYear')), Number(sp.get('checkoutMonth')), Number(sp.get('checkoutDay')));
+        }
+
+        // Path date pairs (e.g., Wego /searches/6535/2026-12-31/2027-01-01 or /2026-12-31/2)
+        if (!checkInDate) {
+            const pathPair = /\/(20\d{2}-\d{2}-\d{2})\/(20\d{2}-\d{2}-\d{2})(?:\/|\?|$)/.exec(parsed.pathname);
+            if (pathPair) {
+                checkInDate = parseUrlDateParam(pathPair[1]);
+                checkOutDate = checkOutDate ?? parseUrlDateParam(pathPair[2]);
+            } else {
+                const pathSingle = /\/(20\d{2}-\d{2}-\d{2})\/(\d{1,3})(?:\/|\?|$)/.exec(parsed.pathname);
+                if (pathSingle) {
+                    checkInDate = parseUrlDateParam(pathSingle[1]);
+                    if (checkInDate && !checkOutDate) {
+                        checkOutDate = addDaysIso(checkInDate, Number(pathSingle[2]));
+                    }
+                }
+            }
+        }
+
+        // Fallback checkOut computation from nights/duration/los when checkIn is known
+        if (checkInDate && !checkOutDate) {
+            for (const durKey of ['nights', 'los', 'duration', 'length_of_stay']) {
+                const rawDur = sp.get(durKey);
+                if (rawDur && /^\d+$/.test(rawDur)) {
+                    const computed = addDaysIso(checkInDate, Number(rawDur));
+                    if (computed) {
+                        checkOutDate = computed;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (checkInDate || checkOutDate) {
+            return { checkInDate, checkOutDate };
+        }
+    }
+
+    return { checkInDate: null, checkOutDate: null };
+}
+
+/**
+ * Verifies that dates embedded in extracted OTA rate links match the requested stay dates.
+ *
+ * @param {Array<{ provider?: string, otaUrl?: string | null }>} otaRates
+ * @param {string | undefined} expectedCheckIn
+ * @param {string | undefined} expectedCheckOut
+ * @param {{ requireRateLinkDates?: boolean }} [options]
+ */
+export function verifyRateLinkDates(otaRates, expectedCheckIn, expectedCheckOut, options = {}) {
+    const { requireRateLinkDates = false } = options;
+    const list = Array.isArray(otaRates) ? otaRates : [];
+
+    let checkedCount = 0;
+    let matchedCount = 0;
+    const mismatchedLinks = [];
+
+    for (const rate of list) {
+        if (!rate || !rate.otaUrl) {
+            continue;
+        }
+        const extracted = extractDatesFromOtaUrl(rate.otaUrl);
+        if (!extracted.checkInDate && !extracted.checkOutDate) {
+            continue;
+        }
+
+        checkedCount += 1;
+        const inOk = !expectedCheckIn || extracted.checkInDate === expectedCheckIn;
+        const outOk = !expectedCheckOut || !extracted.checkOutDate || extracted.checkOutDate === expectedCheckOut;
+
+        if (inOk && outOk) {
+            matchedCount += 1;
+        } else {
+            mismatchedLinks.push({
+                provider: rate.provider ?? 'unknown',
+                observedCheckIn: extracted.checkInDate,
+                observedCheckOut: extracted.checkOutDate,
+            });
+        }
+    }
+
+    if (mismatchedLinks.length > 0) {
+        return {
+            verified: false,
+            reason: 'rate_link_date_mismatch',
+            checkedCount,
+            matchedCount,
+            mismatchedCount: mismatchedLinks.length,
+            mismatchedLinks,
+        };
+    }
+
+    if (requireRateLinkDates && checkedCount === 0) {
+        return {
+            verified: false,
+            reason: 'missing_rate_link_dates',
+            checkedCount,
+            matchedCount,
+            mismatchedCount: 0,
+            mismatchedLinks: [],
+        };
+    }
+
+    return {
+        verified: true,
+        reason: null,
+        checkedCount,
+        matchedCount,
+        mismatchedCount: 0,
+        mismatchedLinks: [],
+    };
+}
+
+/**
+ * Decodes check-in and check-out ISO dates from a Google Travel `ts=` base64 protobuf query param
+ * on search result card URLs (`0a 07 08 <yrVarint> 10 <mm> 18 <dd>` + `12 07 08 <yrVarint> 10 <mm> 18 <dd>`).
+ * Note: unlike `?checkin=`/`?checkout=` URL params (which can remain stale from initial navigation),
+ * the `ts=` protobuf on search cards carries the actual dates used to compute the displayed price.
+ *
+ * @param {unknown} urlOrTs
+ * @returns {{ checkInDate: string | null, checkOutDate: string | null }}
+ */
+export function extractDatesFromSearchTs(urlOrTs) {
+    if (typeof urlOrTs !== 'string' || urlOrTs.trim() === '') {
+        return { checkInDate: null, checkOutDate: null };
+    }
+
+    let tsVal = urlOrTs.trim();
+    if (tsVal.includes('ts=') || /^https?:\/\//i.test(tsVal) || tsVal.startsWith('/')) {
+        try {
+            const parsed = new URL(tsVal, 'https://www.google.com');
+            tsVal = parsed.searchParams.get('ts') || '';
+        } catch {
+            const m = /[?&]ts=([^&]+)/.exec(tsVal);
+            tsVal = m ? decodeURIComponent(m[1]) : '';
+        }
+    }
+    if (!tsVal) {
+        return { checkInDate: null, checkOutDate: null };
+    }
+
+    try {
+        const normalizedB64 = tsVal.replace(/-/g, '+').replace(/_/g, '/');
+        const buf = Buffer.from(normalizedB64, 'base64');
+
+        // Match Check-in (0x0a 0x07 0x08 lo hi 0x10 mm 0x18 dd) and Check-out (0x12 0x07 0x08 lo hi 0x10 mm 0x18 dd)
+        for (let i = 0; i <= buf.length - 18; i += 1) {
+            if (
+                buf[i] === 0x0a
+                && buf[i + 1] === 0x07
+                && buf[i + 2] === 0x08
+                && (buf[i + 3] & 0x80) !== 0
+                && (buf[i + 4] & 0x80) === 0
+                && buf[i + 5] === 0x10
+                && buf[i + 7] === 0x18
+                && buf[i + 9] === 0x12
+                && buf[i + 10] === 0x07
+                && buf[i + 11] === 0x08
+                && (buf[i + 12] & 0x80) !== 0
+                && (buf[i + 13] & 0x80) === 0
+                && buf[i + 14] === 0x10
+                && buf[i + 16] === 0x18
+            ) {
+                const inYear = (buf[i + 3] & 0x7f) | (buf[i + 4] << 7);
+                const inMonth = buf[i + 6];
+                const inDay = buf[i + 8];
+                const outYear = (buf[i + 12] & 0x7f) | (buf[i + 13] << 7);
+                const outMonth = buf[i + 15];
+                const outDay = buf[i + 17];
+
+                const checkInDate = toValidIsoDate(inYear, inMonth, inDay);
+                const checkOutDate = toValidIsoDate(outYear, outMonth, outDay);
+                if (checkInDate && checkOutDate) {
+                    return { checkInDate, checkOutDate };
+                }
+            }
+        }
+    } catch {
+        return { checkInDate: null, checkOutDate: null };
+    }
+
+    return { checkInDate: null, checkOutDate: null };
+}
+
+/**
+ * Verifies that Google search result items carry confirmed price dates (`ts=` protobuf or explicit price dates)
+ * matching the requested check-in and check-out dates, rather than trusting the input box alone.
+ *
+ * @param {Array<Record<string, any>>} items
+ * @param {string | undefined} expectedCheckIn
+ * @param {string | undefined} expectedCheckOut
+ * @param {{ requirePriceDates?: boolean }} [options]
+ */
+export function verifySearchPriceDates(items, expectedCheckIn, expectedCheckOut, options = {}) {
+    const { requirePriceDates = false } = options;
+    const list = Array.isArray(items) ? items : [];
+
+    let checkedCount = 0;
+    let matchedCount = 0;
+    let mismatchedCount = 0;
+
+    for (const item of list) {
+        if (!item || typeof item !== 'object') {
+            continue;
+        }
+        const fromExplicit = (item.priceCheckInDate || item.priceCheckOutDate)
+            ? { checkInDate: item.priceCheckInDate ?? null, checkOutDate: item.priceCheckOutDate ?? null }
+            : null;
+        const extracted = fromExplicit ?? extractDatesFromSearchTs(item.url ?? item.href);
+        if (!extracted.checkInDate && !extracted.checkOutDate) {
+            continue;
+        }
+
+        checkedCount += 1;
+        const inOk = !expectedCheckIn || extracted.checkInDate === expectedCheckIn;
+        const outOk = !expectedCheckOut || !extracted.checkOutDate || extracted.checkOutDate === expectedCheckOut;
+
+        if (inOk && outOk) {
+            matchedCount += 1;
+        } else {
+            mismatchedCount += 1;
+        }
+    }
+
+    if (mismatchedCount > 0) {
+        return {
+            verified: false,
+            reason: 'search_price_date_mismatch',
+            checkedCount,
+            matchedCount,
+            mismatchedCount,
+        };
+    }
+
+    if (requirePriceDates && checkedCount === 0) {
+        return {
+            verified: false,
+            reason: 'missing_search_price_dates',
+            checkedCount,
+            matchedCount,
+            mismatchedCount,
+        };
+    }
+
+    return {
+        verified: true,
+        reason: null,
+        checkedCount,
+        matchedCount,
+        mismatchedCount,
+    };
+}
+
 /**
  * @param {unknown} raw
  * @param {string | null} [fallbackCurrency=null]
@@ -311,6 +777,9 @@ function normalizeOtaRateObject(raw, fallbackCurrency = null) {
         return null;
     }
     const provider = providerRaw.trim();
+    if (!isValidBookingProvider(provider)) {
+        return null;
+    }
 
     const rawPrice1 = raw.price ?? raw.nightlyPrice ?? raw.basePrice ?? raw.rate;
     const rawPrice2 = raw.price2 ?? raw.totalPrice ?? raw.taxesIncludedPrice ?? raw.afterTaxPrice ?? null;
@@ -1184,6 +1653,7 @@ export function extractSearchResultsFromDom(records, options = {}) {
         checkOutDate,
         adults,
         currency = 'USD',
+        requirePriceDates = false,
     } = options;
 
     const fallbackCurrency = normalizeCurrencyOptional(currency) ?? 'USD';
@@ -1244,10 +1714,17 @@ export function extractSearchResultsFromDom(records, options = {}) {
             }
             : wrapperContext;
 
-        const { dateVerified } = verifyStayContext(
+        const stayVerify = verifyStayContext(
             { checkInDate, checkOutDate, adults },
             itemContext,
         );
+        const priceDateCheck = verifySearchPriceDates(
+            [{ url, priceCheckInDate: item.priceCheckInDate, priceCheckOutDate: item.priceCheckOutDate }],
+            checkInDate,
+            checkOutDate,
+            { requirePriceDates },
+        );
+        const dateVerified = stayVerify.dateVerified && priceDateCheck.verified;
 
         const ratingMatch = typeof item.rating === 'number'
             ? item.rating
@@ -1342,7 +1819,7 @@ function parseEntityHtmlFixture(html) {
             const isOfficial = /data-official=["']true["']/i.test(attrs)
                 || textParts.some((t) => /\bofficial\s*(?:site|website)?\b/i.test(t));
 
-            if (provider && uniquePrices.length > 0) {
+            if (isValidBookingProvider(provider) && uniquePrices.length > 0) {
                 items.push({
                     provider,
                     price: uniquePrices[0],
@@ -1366,12 +1843,16 @@ function parseEntityHtmlFixture(html) {
  *   checkOutDate?: string,
  *   adults?: number,
  *   currency?: string,
+ *   requireRateLinkDates?: boolean,
  * }} [options]
  * @returns {{
  *   hotelName: string | null,
  *   entityId: string | null,
  *   currency: string,
  *   dateVerified: boolean,
+ *   dateFailureReason: string | null,
+ *   isListPage: boolean,
+ *   rateLinkStats: { verified: boolean, reason: string | null, checkedCount: number, matchedCount: number, mismatchedCount: number, mismatchedLinks: unknown[] },
  *   otaRates: Array<{ provider: string, price: number | null, price2: number | null, currency: string | null, isOfficial: boolean, otaUrl: string | null }>,
  *   bestPrice: number | null,
  *   officialPrice: number | null,
@@ -1383,6 +1864,7 @@ export function extractEntityOtaRates(records, options = {}) {
         checkOutDate,
         adults,
         currency = 'USD',
+        requireRateLinkDates = false,
     } = options;
     const fallbackCurrency = normalizeCurrencyOptional(currency) ?? 'USD';
 
@@ -1390,20 +1872,51 @@ export function extractEntityOtaRates(records, options = {}) {
     let hotelName = null;
     let entityId = null;
     let wrapperContext = null;
+    let sawResultsHeading = false;
+    let explicitListPage = false;
+    let explicitDetailFalse = false;
+    let searchCardsCount = 0;
 
     if (typeof records === 'string') {
         const parsed = parseEntityHtmlFixture(records);
         rawRates = parsed.items;
         wrapperContext = parsed.observedContext;
+        const h1Match = /<h1\b[^>]*>([\s\S]*?)<\/h1>/i.exec(records);
+        const h1Text = h1Match ? stripHtmlToVisibleText(h1Match[1]) : '';
+        if (h1Text && isResultsListHeading(h1Text)) {
+            sawResultsHeading = true;
+        } else if (h1Text) {
+            hotelName = h1Text;
+        }
+        const detailHrefMatch = /<a\b[^>]*aria-label=["']Open [^"']*in a new tab\.?["'][^>]*href=["']([^"']+)["']/i.exec(records)
+            ?? /<a\b[^>]*href=["']([^"']+)["'][^>]*aria-label=["']Open [^"']*in a new tab\.?["']/i.exec(records);
+        if (detailHrefMatch) {
+            entityId = decodeEntityIdFromQs(detailHrefMatch[1]);
+        }
+        if (/\/travel\/search\?/i.test(records) && rawRates.length === 0) {
+            searchCardsCount = (records.match(/\/travel\/search\?[^"']*\bqs=/gi) ?? []).length;
+        }
     } else if (Array.isArray(records)) {
         rawRates = records;
     } else if (records && typeof records === 'object') {
-        hotelName = typeof (records.hotelName ?? records.name) === 'string'
+        const rawHeading = typeof (records.hotelName ?? records.name) === 'string'
             ? (records.hotelName ?? records.name).trim()
             : null;
+        if (rawHeading && isResultsListHeading(rawHeading)) {
+            sawResultsHeading = true;
+            hotelName = null;
+        } else {
+            hotelName = rawHeading || null;
+        }
+
         entityId = typeof records.entityId === 'string' && records.entityId.trim() !== ''
             ? records.entityId.trim()
-            : null;
+            : decodeEntityIdFromQs(records.detailAnchorHref) ?? decodeEntityIdFromQs(records.url) ?? null;
+
+        explicitListPage = records.isListPage === true;
+        explicitDetailFalse = records.isDetailView === false;
+        searchCardsCount = typeof records.searchCardsCount === 'number' ? records.searchCardsCount : 0;
+
         rawRates = Array.isArray(records.otaRates)
             ? records.otaRates
             : Array.isArray(records.offers)
@@ -1427,13 +1940,24 @@ export function extractEntityOtaRates(records, options = {}) {
 
     const otaRates = deduplicateOtaRates(normalizedRates);
     const { bestPrice, officialPrice } = computeRateSummaries(otaRates);
-    const { dateVerified } = verifyStayContext({ checkInDate, checkOutDate, adults }, wrapperContext);
+    const stayCheck = verifyStayContext({ checkInDate, checkOutDate, adults }, wrapperContext);
+    const rateLinkStats = verifyRateLinkDates(otaRates, checkInDate, checkOutDate, { requireRateLinkDates });
+    const dateVerified = stayCheck.dateVerified && rateLinkStats.verified;
+    const dateFailureReason = !stayCheck.dateVerified
+        ? stayCheck.reason
+        : (!rateLinkStats.verified ? rateLinkStats.reason : null);
+
+    const isListPage = explicitListPage
+        || (otaRates.length === 0 && (explicitDetailFalse || sawResultsHeading || searchCardsCount > 0));
 
     return {
         hotelName,
         entityId,
         currency: otaRates[0]?.currency ?? fallbackCurrency,
         dateVerified,
+        dateFailureReason,
+        isListPage,
+        rateLinkStats,
         otaRates,
         bestPrice,
         officialPrice,
@@ -1512,10 +2036,19 @@ export function mergeExtractionResults({
             };
         }
 
-        if (!resolvedDateVerified) {
+        const searchPriceCheck = verifySearchPriceDates(
+            capped,
+            dateContext?.checkInDate,
+            dateContext?.checkOutDate,
+            { requirePriceDates: Boolean(dateContext?.requirePriceDates) },
+        );
+
+        if (!resolvedDateVerified || !searchPriceCheck.verified) {
             return {
                 valid: false,
-                reason: 'unverified_dates',
+                reason: !searchPriceCheck.verified
+                    ? (searchPriceCheck.reason || 'search_price_date_mismatch')
+                    : 'unverified_dates',
                 mode,
                 sourceUsed,
                 dateVerified: false,
@@ -1541,17 +2074,23 @@ export function mergeExtractionResults({
     const mergedRates = mergeOtaRateLists(rpcRates, domRates);
     const sourceUsed = determineSourceUsed(rpcRates.length > 0, domRates.length > 0);
 
-    const hotelName = (rpcItems && !Array.isArray(rpcItems) ? (rpcItems.hotelName ?? rpcItems.hotels?.[0]?.name) : null)
-        ?? (domItems && !Array.isArray(domItems) ? domItems.hotelName : null)
-        ?? null;
-    const entityId = (rpcItems && !Array.isArray(rpcItems) ? (rpcItems.entityId ?? rpcItems.hotels?.[0]?.entityId) : null)
-        ?? (domItems && !Array.isArray(domItems) ? domItems.entityId : null)
-        ?? null;
+    const domName = domItems && !Array.isArray(domItems) && !isResultsListHeading(domItems.hotelName)
+        ? domItems.hotelName
+        : null;
+    const rpcName = rpcItems && !Array.isArray(rpcItems) && !isResultsListHeading(rpcItems.hotelName)
+        ? rpcItems.hotelName
+        : null;
+    const hotelName = domName ?? rpcName ?? null;
 
+    const domEntityId = domItems && !Array.isArray(domItems) ? domItems.entityId : null;
+    const rpcEntityId = rpcItems && !Array.isArray(rpcItems) ? rpcItems.entityId : null;
+    const entityId = domEntityId ?? rpcEntityId ?? null;
+
+    const isDomListPage = Boolean(domItems && !Array.isArray(domItems) && domItems.isListPage === true);
     if (mergedRates.length === 0) {
         return {
             valid: false,
-            reason: 'empty_extraction',
+            reason: isDomListPage ? 'entity_list_page' : 'empty_extraction',
             mode,
             sourceUsed,
             dateVerified: resolvedDateVerified,
@@ -1564,10 +2103,19 @@ export function mergeExtractionResults({
         };
     }
 
-    if (!resolvedDateVerified) {
+    const linkDateCheck = verifyRateLinkDates(
+        mergedRates,
+        dateContext?.checkInDate,
+        dateContext?.checkOutDate,
+        { requireRateLinkDates: Boolean(dateContext?.requireRateLinkDates) },
+    );
+
+    if (!resolvedDateVerified || !linkDateCheck.verified) {
         return {
             valid: false,
-            reason: 'unverified_dates',
+            reason: !linkDateCheck.verified
+                ? (linkDateCheck.reason || 'rate_link_date_mismatch')
+                : 'unverified_dates',
             mode,
             sourceUsed,
             dateVerified: false,
