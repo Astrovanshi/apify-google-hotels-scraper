@@ -545,6 +545,84 @@ test('runActor wires datacenter->residential fallback, zero-charge on block/unve
     assert.equal(s6.charges.length, 0);
     assert.equal(s6.kvs.get('RUN_INFO').status, 'FAILED');
     assert.match(s6.kvs.get('RUN_INFO').fatalError, /Search mode \("queries"\) is disabled/);
+
+    // Scenario 7: rate_link_price_mismatch (displayed $3428 vs link $250) retries RESIDENTIAL, logs mismatch, saves KVS artifacts, 0 push/charge
+    const priceMismatchUrl = '/travel/lodging/clk?pcurl=https%3A%2F%2Fwww.booking.com%2F%3Fcheckin%3D2027-02-10%26checkout%3D2027-02-14%26selected_currency%3DUSD%26ext_price_total%3D250.00';
+    const priceMismatchLogs = [];
+    const h7 = createMockHarness(
+        {
+            entities: ['The Savoy London'],
+            checkInDate: '2027-02-10',
+            checkOutDate: '2027-02-14',
+            adults: 2,
+            proxyCountry: 'US',
+            enableResidentialFallback: true,
+        },
+        {
+            getPageState: (req) => ({
+                status: 200,
+                url: req.url,
+                html: '<html><body>The Savoy mismatched link price</body></html>',
+                bodyText: 'The Savoy mismatched link price',
+                domSnapshot: {
+                    hotelName: 'The Savoy',
+                    entityId: 'ChUIqbjvp9r_u_oVGgkvbS8wMjIyMGQQAQ',
+                    pageContext: {
+                        displayedCheckIn: 'Wed, Feb 10',
+                        displayedCheckOut: 'Sun, Feb 14',
+                        displayedAdults: '2',
+                    },
+                    otaRates: [
+                        {
+                            provider: 'Booking.com',
+                            labelTexts: ['Total per night', 'Nightly price with taxes + fees', 'Nightly price with taxes + fees', 'Stay total with taxes + fees'],
+                            priceTexts: ['$857', '$857', '$857', '$3,428'],
+                            otaUrl: priceMismatchUrl,
+                        },
+                    ],
+                },
+            }),
+        },
+    );
+
+    const Base7 = h7.MockPlaywrightCrawler;
+    class PriceMismatchCrawler extends Base7 {
+        async run(reqs) {
+            const origHandler = this.opts.requestHandler;
+            this.opts.requestHandler = async (ctx) => origHandler({
+                ...ctx,
+                page: {
+                    ...ctx.page,
+                    locator: () => ({
+                        first: () => ({
+                            count: async () => 0,
+                            waitFor: async () => {},
+                        }),
+                    }),
+                },
+                log: {
+                    info: () => {},
+                    warning: (msg) => priceMismatchLogs.push(msg),
+                },
+            });
+            return super.run(reqs);
+        }
+    }
+
+    await runActor({ Actor: h7.mockActor, PlaywrightCrawler: PriceMismatchCrawler });
+    const s7 = h7.getState();
+    assert.equal(s7.pushedItems.length, 0);
+    assert.equal(s7.charges.length, 0);
+    const failLogs7 = priceMismatchLogs.filter((m) => /FAIL/.test(m));
+    assert.equal(failLogs7.length, 2);
+    assert.match(failLogs7[0], /rate_link_price_mismatch.*displayedTotal=3428 rateLinkPrice=250 currency=USD/);
+    assert.match(failLogs7[1], /rate_link_price_mismatch.*displayedTotal=3428 rateLinkPrice=250 currency=USD/);
+    const runInfo7 = s7.kvs.get('RUN_INFO');
+    assert.equal(runInfo7.status, 'FAILED');
+    assert.equal(runInfo7.attemptLogs[0].mismatchDetails[0].expectedPrice, 3428);
+    assert.equal(runInfo7.attemptLogs[0].mismatchDetails[0].decodedPrice, 250);
+    assert.ok(s7.kvs.has(runInfo7.attemptLogs[0].screenshotKey));
+    assert.ok(s7.kvs.has(runInfo7.attemptLogs[1].htmlKey));
 });
 
 function MockPlaywrightCrawlerWithLog(harness, loggedWarnings) {

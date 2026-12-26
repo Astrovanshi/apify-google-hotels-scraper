@@ -10,6 +10,7 @@ import {
     isValidBookingProvider,
     mergeExtractionResults,
     parseBatchexecutePayloads,
+    verifyRateLinkDates,
     verifyStayContext,
 } from './extractor.js';
 import {
@@ -54,10 +55,13 @@ function logAttemptFailure(log, {
     const parts = [`[${tierLabel} FAIL] mode=${mode} target="${target}" reason=${reason}; ${actionText}.`];
 
     if (Array.isArray(mismatchDetails) && mismatchDetails.length > 0) {
-        const formatted = mismatchDetails.slice(0, 10).map((m) => (
-            `"${m.name || 'item'}": expected=${m.expectedCheckIn ?? '?'}..${m.expectedCheckOut ?? '?'} decoded=${m.decodedCheckIn ?? 'null'}..${m.decodedCheckOut ?? 'null'}`
-        )).join(' | ');
-        parts.push(`Date mismatches (${mismatchDetails.length}): ${formatted}`);
+        const formatted = mismatchDetails.slice(0, 10).map((m) => {
+            if (m.expectedPrice !== undefined || m.decodedPrice !== undefined) {
+                return `"${m.name || 'item'}": displayedTotal=${m.expectedPrice ?? '?'} rateLinkPrice=${m.decodedPrice ?? '?'} currency=${m.currency ?? '?'}`;
+            }
+            return `"${m.name || 'item'}": expected=${m.expectedCheckIn ?? '?'}..${m.expectedCheckOut ?? '?'} decoded=${m.decodedCheckIn ?? 'null'}..${m.decodedCheckOut ?? 'null'}`;
+        }).join(' | ');
+        parts.push(`Details (${mismatchDetails.length}): ${formatted}`);
     }
 
     if (screenshotKey || htmlKey) {
@@ -139,8 +143,12 @@ function buildExpectedDateNeedles(isoDate) {
         `${mm}/${dd}/${yyyy}`,
         `${dd}/${mm}/${yyyy}`,
         `${mm}${dd}${yyyy}`,
+        `${dd}${mm}${yyyy}`,
+        `${dd}-${mm}-${yyyy}`,
         `${dd}%2F${mm}%2F${yyyy}`,
         `${mm}%2F${dd}%2F${yyyy}`,
+        `dayIn=${dd}&monthIn=${mm}&yearIn=${yyyy}`,
+        `dayIn%3D${dd}%26monthIn%3D${mm}%26yearIn%3D${yyyy}`,
     ];
 }
 
@@ -169,28 +177,42 @@ async function syncGoogleHotelsUi(page, userData, log) {
         }
 
         await page.locator('input[aria-label*="Check-in" i]:visible').first().waitFor({ state: 'visible', timeout: 8000 }).catch(() => {});
+        await page.locator('a[href^="/travel/lodging/clk"], a[href*="/travel/search?"][href*="qs="]').first().waitFor({ state: 'attached', timeout: 8000 }).catch(() => {});
+        await page.waitForTimeout?.(500);
 
-        // 1. Sync Check-in & Check-out dates if Google SPA defaulted them
-        const currentStay = await page.evaluate(() => {
+        const readCurrentStayAndLinks = async () => page.evaluate(() => {
             const checkInEl = document.querySelector('input[aria-label="Check-in"], input[aria-label*="Check-in" i]');
             const checkOutEl = document.querySelector('input[aria-label="Check-out"], input[aria-label*="Check-out" i]');
             const travEl = document.querySelector('[role="button"][aria-label*="Number of travelers" i]');
+            const clkUrls = [...document.querySelectorAll('a[href^="/travel/lodging/clk"]')]
+                .map((a) => a.getAttribute('href'))
+                .filter(Boolean);
             return {
                 displayedCheckIn: checkInEl?.value || checkInEl?.getAttribute('aria-label') || undefined,
                 displayedCheckOut: checkOutEl?.value || checkOutEl?.getAttribute('aria-label') || undefined,
                 displayedAdults: travEl?.getAttribute('aria-label') || undefined,
+                clkUrls,
             };
         });
 
-        const dateCheck = verifyStayContext(
-            { checkInDate: userData.checkInDate, checkOutDate: userData.checkOutDate },
-            currentStay,
-        );
+        const isEntitySynced = (state) => {
+            const stayOk = verifyStayContext(
+                { checkInDate: userData.checkInDate, checkOutDate: userData.checkOutDate },
+                state,
+            ).dateVerified;
+            if (!stayOk) {
+                return false;
+            }
+            if (userData.mode === 'entity' && Array.isArray(state.clkUrls) && state.clkUrls.length > 0) {
+                const rateLinks = state.clkUrls.map((otaUrl) => ({ otaUrl }));
+                return verifyRateLinkDates(rateLinks, userData.checkInDate, userData.checkOutDate, { requireRateLinkDates: true }).verified;
+            }
+            return true;
+        };
 
-        if (!dateCheck.dateVerified) {
+        const runDatePickerOnce = async (clickReset) => {
             const openDateDialog = async () => {
                 for (let openAttempt = 0; openAttempt < 2; openAttempt += 1) {
-                    await page.evaluate?.(() => window.scrollTo(0, 0)).catch(() => {});
                     const checkInInput = page.locator('input[aria-label="Check-in"]:visible, input[aria-label*="Check-in" i]:visible').first();
                     if (await checkInInput.count() === 0) {
                         return false;
@@ -208,157 +230,194 @@ async function syncGoogleHotelsUi(page, userData, log) {
             };
 
             const calendarOpened = await openDateDialog();
-            if (calendarOpened) {
-                const selectIsoDate = async (isoDate) => {
-                    for (let step = 0; step < 14; step += 1) {
-                        const clickedVisible = await page.evaluate((targetIso) => {
-                            const dialog = [...document.querySelectorAll('[role="dialog"]')].find((d) => {
-                                const r = d.getBoundingClientRect();
-                                return r.width > 100 && r.height > 100;
-                            });
-                            if (!dialog) {
-                                return { found: false, minIso: null };
-                            }
-                            const dr = dialog.getBoundingClientRect();
-                            const inBoundsDays = [...dialog.querySelectorAll('[data-iso]')].filter((el) => {
-                                const r = el.getBoundingClientRect();
-                                return r.width > 0 && r.height > 0 && r.left >= dr.left - 2 && r.right <= dr.right + 2;
-                            });
-                            const targetEl = inBoundsDays.find((el) => el.getAttribute('data-iso') === targetIso);
-                            if (targetEl) {
-                                const clickable = targetEl.querySelector('[role="button"], button') || targetEl;
-                                clickable.click();
-                                return { found: true, minIso: null };
-                            }
-                            const sortedIsos = inBoundsDays
-                                .map((el) => el.getAttribute('data-iso'))
-                                .filter(Boolean)
-                                .sort();
-                            return { found: false, minIso: sortedIsos[0] || null };
-                        }, isoDate).catch(() => ({ found: false, minIso: null }));
-
-                        if (clickedVisible.found) {
-                            return true;
-                        }
-
-                        const needPrev = Boolean(clickedVisible.minIso && isoDate < clickedVisible.minIso);
-                        const navBtn = needPrev
-                            ? page.locator('[role="dialog"]:visible button[aria-label="Previous"]:visible, [role="dialog"]:visible button[aria-label*="Previous month" i]:visible').first()
-                            : page.locator('[role="dialog"]:visible button[aria-label="Next"]:visible, [role="dialog"]:visible button[aria-label*="Next month" i]:visible').last();
-
-                        if (await navBtn.count() === 0) {
-                            break;
-                        }
-                        await navBtn.click({ timeout: 3000, noWaitAfter: true });
-                        await page.waitForTimeout?.(450);
-                    }
-                    return false;
-                };
-
-                const pickedIn = await selectIsoDate(userData.checkInDate);
-                await page.waitForTimeout?.(350);
-                let pickedOut = pickedIn ? await selectIsoDate(userData.checkOutDate) : false;
-                await page.waitForTimeout?.(300);
-
-                const doneBtn = page.locator('[role="dialog"]:visible button:has-text("Done"):visible, button:has-text("Done"):visible').first();
-                if (pickedIn && pickedOut && await doneBtn.count() > 0 && typeof doneBtn.isDisabled === 'function') {
-                    const isStillDisabled = await doneBtn.isDisabled().catch(() => false);
-                    if (isStillDisabled) {
-                        // Re-click checkOutDate once in case calendar animation swallowed first check-out click
-                        await page.waitForTimeout?.(300);
-                        pickedOut = await selectIsoDate(userData.checkOutDate);
-                        await page.waitForTimeout?.(300);
-                    }
-                }
-
-                const canClickDone = pickedIn && pickedOut && (
-                    await doneBtn.count() === 0
-                    || typeof doneBtn.isDisabled !== 'function'
-                    || !(await doneBtn.isDisabled().catch(() => false))
-                );
-
-                if (canClickDone) {
-                    changed = true;
-                    if (await doneBtn.count() > 0) {
-                        await doneBtn.click({ timeout: 5000, noWaitAfter: true });
-                    }
-                    await page.waitForLoadState?.('networkidle', { timeout: 8000 }).catch(() => {});
-                    await page.waitForTimeout?.(1000);
-
-                    if (userData.mode === 'entity') {
-                        const needles = buildExpectedDateNeedles(userData.checkInDate);
-                        await page.waitForFunction?.(
-                            (expectedNeedles) => {
-                                const links = [...document.querySelectorAll('a[href^="/travel/lodging/clk"]')];
-                                if (links.length === 0) {
-                                    return false;
-                                }
-                                return links.some((a) => {
-                                    const rawHref = a.getAttribute('href') || '';
-                                    let decoded = rawHref;
-                                    try {
-                                        decoded = decodeURIComponent(rawHref);
-                                    } catch {
-                                        // keep rawHref
-                                    }
-                                    return expectedNeedles.some((needle) => rawHref.includes(needle) || decoded.includes(needle));
-                                });
-                            },
-                            needles,
-                            { timeout: 10000 },
-                        ).catch(() => {});
-                    } else if (userData.mode === 'search') {
-                        const [iy, im, id] = userData.checkInDate.split('-').map(Number);
-                        const [oy, om, od] = userData.checkOutDate.split('-').map(Number);
-                        const sigBytes = [
-                            0x0a, 0x07, 0x08, (iy & 0x7f) | 0x80, iy >> 7, 0x10, im, 0x18, id,
-                            0x12, 0x07, 0x08, (oy & 0x7f) | 0x80, oy >> 7, 0x10, om, 0x18, od,
-                        ];
-                        await page.waitForFunction?.(
-                            (expectedSig) => {
-                                const primaryLinks = [...document.querySelectorAll('a[href*="/travel/search?"][href*="qs="][aria-label]')]
-                                    .filter((a) => {
-                                        const aria = (a.getAttribute('aria-label') || '').trim();
-                                        return aria && !/^(?:Prices starting|View prices|Photos for|Open |\d(?:\.\d)? out of 5|Amenities)/i.test(aria);
-                                    });
-                                if (primaryLinks.length === 0) {
-                                    return false;
-                                }
-                                return primaryLinks.every((a) => {
-                                    try {
-                                        const ts = new URL(a.getAttribute('href') || '', 'https://www.google.com').searchParams.get('ts');
-                                        if (!ts) {
-                                            return false;
-                                        }
-                                        const bin = atob(ts.replace(/-/g, '+').replace(/_/g, '/'));
-                                        for (let i = 0; i <= bin.length - expectedSig.length; i += 1) {
-                                            let match = true;
-                                            for (let j = 0; j < expectedSig.length; j += 1) {
-                                                if (bin.charCodeAt(i + j) !== expectedSig[j]) {
-                                                    match = false;
-                                                    break;
-                                                }
-                                            }
-                                            if (match) {
-                                                return true;
-                                            }
-                                        }
-                                    } catch {
-                                        return false;
-                                    }
-                                    return false;
-                                });
-                            },
-                            sigBytes,
-                            { timeout: 12000 },
-                        ).catch(() => {});
-                    }
-                } else {
-                    log?.warning?.(`Date picker failed to select ${userData.checkInDate}..${userData.checkOutDate} (pickedIn=${pickedIn}, pickedOut=${pickedOut}).`);
-                    await page.keyboard?.press?.('Escape').catch(() => {});
-                }
-            } else {
+            if (!calendarOpened) {
                 log?.warning?.(`Date picker calendar dialog did not open for ${userData.checkInDate}..${userData.checkOutDate}.`);
+                return false;
+            }
+
+            if (clickReset) {
+                const resetBtn = page.locator('[role="dialog"]:visible button:has-text("Reset"):visible').first();
+                if (await resetBtn.count() > 0) {
+                    const resetDisabled = await resetBtn.isDisabled?.().catch(() => false);
+                    if (!resetDisabled) {
+                        await resetBtn.click({ timeout: 3000, noWaitAfter: true }).catch(() => {});
+                        await page.waitForTimeout?.(300);
+                    }
+                }
+            }
+
+            const selectIsoDate = async (isoDate) => {
+                for (let step = 0; step < 14; step += 1) {
+                    const targetCell = await page.evaluate((targetIso) => {
+                        const dialog = [...document.querySelectorAll('[role="dialog"]')].find((d) => {
+                            const r = d.getBoundingClientRect();
+                            return r.width > 100 && r.height > 100;
+                        });
+                        if (!dialog) {
+                            return { found: false, minIso: null };
+                        }
+                        const dr = dialog.getBoundingClientRect();
+                        const inBoundsDays = [...dialog.querySelectorAll('[data-iso]')].filter((el) => {
+                            const r = el.getBoundingClientRect();
+                            return r.width > 0 && r.height > 0 && r.left >= dr.left - 2 && r.right <= dr.right + 2;
+                        });
+                        const targetEl = inBoundsDays.find((el) => el.getAttribute('data-iso') === targetIso);
+                        if (targetEl) {
+                            const clickable = targetEl.querySelector('[role="button"], button') || targetEl;
+                            const cr = clickable.getBoundingClientRect();
+                            if (cr.width > 0 && cr.height > 0) {
+                                return {
+                                    found: true,
+                                    x: cr.left + (cr.width / 2),
+                                    y: cr.top + (cr.height / 2),
+                                };
+                            }
+                            clickable.click();
+                            return { found: true, x: null, y: null };
+                        }
+                        const sortedIsos = inBoundsDays
+                            .map((el) => el.getAttribute('data-iso'))
+                            .filter(Boolean)
+                            .sort();
+                        return { found: false, minIso: sortedIsos[0] || null };
+                    }, isoDate).catch(() => ({ found: false, minIso: null }));
+
+                    if (targetCell.found) {
+                        if (targetCell.x !== null && targetCell.y !== null && typeof page.mouse?.click === 'function') {
+                            await page.mouse.click(targetCell.x, targetCell.y);
+                        } else {
+                            await page.evaluate((targetIso) => {
+                                const dialog = [...document.querySelectorAll('[role="dialog"]')].find((d) => d.getBoundingClientRect().width > 100);
+                                const el = dialog?.querySelector(`[data-iso="${targetIso}"]`);
+                                (el?.querySelector('[role="button"], button') || el)?.click();
+                            }, isoDate).catch(() => {});
+                        }
+                        return true;
+                    }
+
+                    const needPrev = Boolean(targetCell.minIso && isoDate < targetCell.minIso);
+                    const navBtn = needPrev
+                        ? page.locator('[role="dialog"]:visible button[aria-label="Previous"]:visible, [role="dialog"]:visible button[aria-label*="Previous month" i]:visible').first()
+                        : page.locator('[role="dialog"]:visible button[aria-label="Next"]:visible, [role="dialog"]:visible button[aria-label*="Next month" i]:visible').last();
+
+                    if (await navBtn.count() === 0) {
+                        break;
+                    }
+                    await navBtn.click({ timeout: 3000, noWaitAfter: true });
+                    await page.waitForTimeout?.(450);
+                }
+                return false;
+            };
+
+            const pickedIn = await selectIsoDate(userData.checkInDate);
+            await page.waitForTimeout?.(350);
+            let pickedOut = pickedIn ? await selectIsoDate(userData.checkOutDate) : false;
+            await page.waitForTimeout?.(300);
+
+            const doneBtn = page.locator('[role="dialog"]:visible button:has-text("Done"):visible, button:has-text("Done"):visible').first();
+            if (pickedIn && pickedOut && await doneBtn.count() > 0 && typeof doneBtn.isDisabled === 'function') {
+                const isStillDisabled = await doneBtn.isDisabled().catch(() => false);
+                if (isStillDisabled) {
+                    await page.waitForTimeout?.(300);
+                    pickedOut = await selectIsoDate(userData.checkOutDate);
+                    await page.waitForTimeout?.(300);
+                }
+            }
+
+            const canClickDone = pickedIn && pickedOut && (
+                await doneBtn.count() === 0
+                || typeof doneBtn.isDisabled !== 'function'
+                || !(await doneBtn.isDisabled().catch(() => false))
+            );
+
+            if (!canClickDone) {
+                log?.warning?.(`Date picker failed to select ${userData.checkInDate}..${userData.checkOutDate} (pickedIn=${pickedIn}, pickedOut=${pickedOut}).`);
+                await page.keyboard?.press?.('Escape').catch(() => {});
+                return false;
+            }
+
+            changed = true;
+            if (await doneBtn.count() > 0) {
+                await doneBtn.click({ timeout: 5000, noWaitAfter: true });
+            }
+            await page.waitForLoadState?.('networkidle', { timeout: 8000 }).catch(() => {});
+            await page.waitForTimeout?.(1200);
+
+            if (userData.mode === 'entity') {
+                const inNeedles = buildExpectedDateNeedles(userData.checkInDate);
+                const outNeedles = buildExpectedDateNeedles(userData.checkOutDate);
+                const [inY, inM, inD] = userData.checkInDate.split('-');
+                const [outY, outM, outD] = userData.checkOutDate.split('-');
+                const shortMonths = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+                const expInHuman = `${shortMonths[Number(inM) - 1]} ${Number(inD)}`;
+                const expOutHuman = `${shortMonths[Number(outM) - 1]} ${Number(outD)}`;
+
+                await page.waitForFunction?.(
+                    ({ expectedIn, expectedOut, expectedInHuman, expectedOutHuman, inYear, inMonth, inDay, outYear, outMonth, outDay }) => {
+                        const ciVal = document.querySelector('input[aria-label="Check-in"], input[aria-label*="Check-in" i]')?.value || '';
+                        const coVal = document.querySelector('input[aria-label="Check-out"], input[aria-label*="Check-out" i]')?.value || '';
+                        if (!ciVal.includes(expectedInHuman) || !coVal.includes(expectedOutHuman)) {
+                            return false;
+                        }
+                        const links = [...document.querySelectorAll('a[href^="/travel/lodging/clk"]')];
+                        if (links.length === 0) {
+                            return false;
+                        }
+                        let matchedCount = 0;
+                        for (const a of links) {
+                            const rawHref = a.getAttribute('href') || '';
+                            let decoded = rawHref;
+                            try {
+                                decoded = decodeURIComponent(rawHref);
+                                decoded = decodeURIComponent(decoded);
+                            } catch {
+                                // keep best decoded
+                            }
+                            const hasIn = expectedIn.some((n) => rawHref.includes(n) || decoded.includes(n));
+                            const hasOut = expectedOut.some((n) => rawHref.includes(n) || decoded.includes(n))
+                                || decoded.includes(`yearIn=${inYear}`) && decoded.includes(`monthIn=${inMonth}`) && decoded.includes(`dayIn=${inDay}`);
+                            if (hasIn && hasOut) {
+                                matchedCount += 1;
+                                continue;
+                            }
+                            // Fail wait early if any link explicitly displays a conflicting YYYY-MM-DD checkin date
+                            const explicitIso = /(?:check_?in|startDate|begin|arrival|ci)=?(20\d{2}-\d{2}-\d{2})/i.exec(decoded);
+                            if (explicitIso && explicitIso[1] !== `${inYear}-${inMonth}-${inDay}`) {
+                                return false;
+                            }
+                            const explicitOutIso = /(?:check_?out|endDate|end|co)=?(20\d{2}-\d{2}-\d{2})/i.exec(decoded);
+                            if (explicitOutIso && explicitOutIso[1] !== `${outYear}-${outMonth}-${outDay}`) {
+                                return false;
+                            }
+                        }
+                        return matchedCount >= 1;
+                    },
+                    {
+                        expectedIn: inNeedles,
+                        expectedOut: outNeedles,
+                        expectedInHuman: expInHuman,
+                        expectedOutHuman: expOutHuman,
+                        inYear: inY,
+                        inMonth: inM,
+                        inDay: inD,
+                        outYear: outY,
+                        outMonth: outM,
+                        outDay: outD,
+                    },
+                    { timeout: 15000 },
+                ).catch(() => {});
+            }
+            return true;
+        };
+
+        // 1. Sync Check-in & Check-out dates if Google SPA defaulted them or rate links have stale dates
+        const initialStayState = await readCurrentStayAndLinks();
+        if (!isEntitySynced(initialStayState)) {
+            await runDatePickerOnce(false);
+            const afterFirstPass = await readCurrentStayAndLinks();
+            if (!isEntitySynced(afterFirstPass)) {
+                log?.warning?.(`Rates still showed stale dates after first date picker pass (${afterFirstPass.displayedCheckIn} -> ${afterFirstPass.displayedCheckOut}); retrying date picker once.`);
+                await runDatePickerOnce(true);
             }
         }
 
@@ -449,6 +508,10 @@ async function syncGoogleHotelsUi(page, userData, log) {
                         ).catch(() => {});
                         await page.waitForLoadState?.('networkidle', { timeout: 6000 }).catch(() => {});
                         await page.waitForTimeout?.(2000);
+                        if (!isEntitySynced(await readCurrentStayAndLinks())) {
+                            log?.warning?.('Currency change reset stay dates; re-syncing date picker.');
+                            await runDatePickerOnce(false);
+                        }
                         if (userData.mode === 'search') {
                             await page.locator('a[href*="/travel/search?"][href*="qs="][aria-label]').first().waitFor({ state: 'attached', timeout: 6000 }).catch(() => {});
                         }
@@ -657,6 +720,8 @@ async function collectDomSnapshot(page, mode) {
                 continue;
             }
 
+            const labelTexts = [...node.querySelectorAll('.V5vyfc span')].map(cleanText).filter(Boolean);
+            const priceTexts = [...node.querySelectorAll('.QoBrxc span')].map(cleanText).filter(Boolean);
             const priceSourceText = leafTexts.length > 0 ? leafTexts.join(' ') : rowText;
             const allPrices = [...priceSourceText.matchAll(/(?:US\$|CA\$|AU\$|C\$|A\$|[$€£₹¥])\s*\d[\d,.]*(?:\s*(?:Cr|L|K))?\b/gi)].map((m) => m[0]);
             const uniquePrices = [...new Set(allPrices)];
@@ -664,17 +729,19 @@ async function collectDomSnapshot(page, mode) {
                 || leafTexts.some((t) => /\bofficial\s*(?:site|website)?\b/i.test(t))
                 || /\bofficial\s*(?:site|website)?\b/i.test(rowText);
 
-            if (uniquePrices.length > 0) {
+            if (uniquePrices.length > 0 || priceTexts.length > 0) {
                 const candidate = {
                     provider,
-                    price: uniquePrices[0],
+                    labelTexts,
+                    priceTexts,
+                    price: uniquePrices[0] ?? priceTexts[0] ?? null,
                     price2: uniquePrices.length > 1 ? uniquePrices[uniquePrices.length - 1] : null,
                     isOfficial,
                     otaUrl: href,
                 };
                 const key = `${provider.toLowerCase()}|${isOfficial ? '1' : '0'}`;
                 const existing = byOfferKey.get(key);
-                if (!existing || (!existing.price2 && candidate.price2)) {
+                if (!existing || (!existing.price2 && candidate.price2) || (existing.labelTexts.length === 0 && candidate.labelTexts.length > 0)) {
                     byOfferKey.set(key, candidate);
                 }
             }
@@ -874,10 +941,20 @@ export async function runActor(deps = {}) {
                         ) {
                             const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
                             const targetNorm = norm(userData.target);
-                            const isSpecificName = targetNorm.split(' ').length >= 2;
-                            const exactCand = isSpecificName
+                            const targetTokens = targetNorm.split(' ').filter(Boolean);
+                            const isSpecificName = targetTokens.length >= 2;
+                            let exactCand = isSpecificName
                                 ? domSnapshot.searchCandidates.find((c) => norm(c.name) === targetNorm)
                                 : null;
+                            if (!exactCand && isSpecificName) {
+                                const uniqueSubMatches = domSnapshot.searchCandidates.filter((c) => {
+                                    const cTokens = norm(c.name).split(' ').filter(Boolean);
+                                    return cTokens.length >= 2 && cTokens.every((t) => targetTokens.includes(t));
+                                });
+                                if (uniqueSubMatches.length === 1) {
+                                    [exactCand] = uniqueSubMatches;
+                                }
+                            }
                             const resolvedId = exactCand ? decodeEntityIdFromQs(exactCand.href) : null;
                             if (resolvedId) {
                                 capturedPayloads.length = 0;
@@ -939,6 +1016,7 @@ export async function runActor(deps = {}) {
                             const isDateFailure = merged.reason === 'unverified_dates'
                                 || merged.reason === 'rate_link_date_mismatch'
                                 || merged.reason === 'missing_rate_link_dates'
+                                || merged.reason === 'rate_link_price_mismatch'
                                 || merged.reason === 'search_price_date_mismatch'
                                 || merged.reason === 'missing_search_price_dates';
                             const fallback = shouldFallbackToResidential({ userData });

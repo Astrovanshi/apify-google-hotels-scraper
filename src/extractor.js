@@ -406,7 +406,15 @@ function parseUrlDateParam(value, slashOrder = 'auto') {
 
     const mdyCompact = /^(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(20\d{2})$/.exec(trimmed);
     if (mdyCompact) {
+        if (slashOrder === 'dmy') {
+            return toValidIsoDate(Number(mdyCompact[3]), Number(mdyCompact[2]), Number(mdyCompact[1]));
+        }
         return toValidIsoDate(Number(mdyCompact[3]), Number(mdyCompact[1]), Number(mdyCompact[2]));
+    }
+
+    const dmyCompact = /^([0-2]\d|3[01])(0[1-9]|1[0-2])(20\d{2})$/.exec(trimmed);
+    if (dmyCompact && slashOrder === 'dmy') {
+        return toValidIsoDate(Number(dmyCompact[3]), Number(dmyCompact[2]), Number(dmyCompact[1]));
     }
 
     const slashMatch = /^(\d{1,2})\/(\d{1,2})\/(20\d{2})$/.exec(trimmed);
@@ -424,8 +432,61 @@ function parseUrlDateParam(value, slashOrder = 'auto') {
 }
 
 /**
+ * Computes stay length in nights (>= 1) from ISO check-in and check-out dates.
+ *
+ * @param {string | undefined} checkInDate
+ * @param {string | undefined} checkOutDate
+ * @returns {number}
+ */
+export function computeStayNights(checkInDate, checkOutDate) {
+    if (typeof checkInDate !== 'string' || typeof checkOutDate !== 'string') {
+        return 1;
+    }
+    if (!ISO_DATE_RE.test(checkInDate.trim()) || !ISO_DATE_RE.test(checkOutDate.trim())) {
+        return 1;
+    }
+    const startMs = Date.parse(`${checkInDate.trim()}T00:00:00Z`);
+    const endMs = Date.parse(`${checkOutDate.trim()}T00:00:00Z`);
+    const diff = Math.round((endMs - startMs) / 86400000);
+    return Number.isInteger(diff) && diff >= 1 ? diff : 1;
+}
+
+/**
+ * Unwraps nested redirect parameters (`pcurl`, `turl`, `destinationURL`, `adurl`, `url`, `u`)
+ * from a Google `/travel/lodging/clk` outbound link, ordered deepest-first.
+ *
+ * @param {string} rawUrl
+ * @returns {string[]}
+ */
+function unwrapRedirectUrls(rawUrl) {
+    let currentUrlStr = rawUrl.trim();
+    const visitedUrls = [currentUrlStr];
+
+    for (let depth = 0; depth < 5; depth += 1) {
+        try {
+            const parsed = new URL(currentUrlStr, 'https://www.google.com');
+            const wrapped = parsed.searchParams.get('pcurl')
+                ?? parsed.searchParams.get('turl')
+                ?? parsed.searchParams.get('destinationURL')
+                ?? parsed.searchParams.get('adurl')
+                ?? parsed.searchParams.get('url')
+                ?? parsed.searchParams.get('u');
+            if (!wrapped || !/^https?:\/\//i.test(wrapped) || visitedUrls.includes(wrapped)) {
+                break;
+            }
+            currentUrlStr = wrapped;
+            visitedUrls.unshift(currentUrlStr);
+        } catch {
+            break;
+        }
+    }
+
+    return visitedUrls;
+}
+
+/**
  * Extracts check-in and check-out ISO dates from a Google Hotels `/travel/lodging/clk` URL
- * (by unwrapping `pcurl`, `adurl`, `url`, or direct partner query/path params).
+ * (by recursively unwrapping `pcurl`, `turl`, `destinationURL`, `adurl`, `url`, `u`).
  *
  * @param {unknown} otaUrl
  * @returns {{ checkInDate: string | null, checkOutDate: string | null }}
@@ -435,25 +496,7 @@ export function extractDatesFromOtaUrl(otaUrl) {
         return { checkInDate: null, checkOutDate: null };
     }
 
-    let currentUrlStr = otaUrl.trim();
-    const visitedUrls = [currentUrlStr];
-
-    for (let depth = 0; depth < 3; depth += 1) {
-        try {
-            const parsed = new URL(currentUrlStr, 'https://www.google.com');
-            const wrapped = parsed.searchParams.get('pcurl')
-                ?? parsed.searchParams.get('adurl')
-                ?? parsed.searchParams.get('url')
-                ?? parsed.searchParams.get('u');
-            if (!wrapped || !/^https?:\/\//i.test(wrapped)) {
-                break;
-            }
-            currentUrlStr = wrapped;
-            visitedUrls.unshift(currentUrlStr);
-        } catch {
-            break;
-        }
-    }
+    const visitedUrls = unwrapRedirectUrls(otaUrl);
 
     for (const candidateStr of visitedUrls) {
         let parsed;
@@ -481,6 +524,10 @@ export function extractDatesFromOtaUrl(otaUrl) {
         if (!checkInDate && sp.get('fecha_entrada')) {
             checkInDate = parseUrlDateParam(sp.get('fecha_entrada'), 'dmy');
         }
+        // ixigo: checkinDate=10022027 (DDMMYYYY)
+        if (!checkInDate && sp.get('checkinDate')) {
+            checkInDate = parseUrlDateParam(sp.get('checkinDate'), 'dmy');
+        }
 
         for (const key of ['check_out', 'checkOut', 'checkout', 'check-out', 'endDate', 'co', 'end']) {
             const val = sp.get(key);
@@ -496,8 +543,20 @@ export function extractDatesFromOtaUrl(otaUrl) {
         if (!checkOutDate && sp.get('fecha_salida')) {
             checkOutDate = parseUrlDateParam(sp.get('fecha_salida'), 'dmy');
         }
+        if (!checkOutDate && sp.get('checkoutDate')) {
+            checkOutDate = parseUrlDateParam(sp.get('checkoutDate'), 'dmy');
+        }
 
-        // Split Year/Month/Day params (e.g., Agoda CkInYear/CkInMonth/CkInDay, müv AI checkinYear/Month/Day)
+        // Traveloka spec=10-02-2027.14-02-2027.4.1...
+        if (!checkInDate && sp.get('spec')) {
+            const specMatch = /^(\d{2})-(\d{2})-(20\d{2})\.(\d{2})-(\d{2})-(20\d{2})/.exec(sp.get('spec'));
+            if (specMatch) {
+                checkInDate = toValidIsoDate(Number(specMatch[3]), Number(specMatch[2]), Number(specMatch[1]));
+                checkOutDate = toValidIsoDate(Number(specMatch[6]), Number(specMatch[5]), Number(specMatch[4]));
+            }
+        }
+
+        // Split Year/Month/Day params (Agoda CkInYear, müv checkinYear, Accor/Koddi dayIn/monthIn/yearIn/nightNb)
         if (!checkInDate && sp.get('CkInYear') && sp.get('CkInMonth') && sp.get('CkInDay')) {
             checkInDate = toValidIsoDate(Number(sp.get('CkInYear')), Number(sp.get('CkInMonth')), Number(sp.get('CkInDay')));
         }
@@ -510,8 +569,11 @@ export function extractDatesFromOtaUrl(otaUrl) {
         if (!checkOutDate && sp.get('checkoutYear') && sp.get('checkoutMonth') && sp.get('checkoutDay')) {
             checkOutDate = toValidIsoDate(Number(sp.get('checkoutYear')), Number(sp.get('checkoutMonth')), Number(sp.get('checkoutDay')));
         }
+        if (!checkInDate && sp.get('yearIn') && sp.get('monthIn') && sp.get('dayIn')) {
+            checkInDate = toValidIsoDate(Number(sp.get('yearIn')), Number(sp.get('monthIn')), Number(sp.get('dayIn')));
+        }
 
-        // Path date pairs (e.g., Wego /searches/6535/2026-12-31/2027-01-01 or /2026-12-31/2)
+        // Path date pairs (Wego /2026-12-31/2027-01-01, Catchit _1002202714022027_)
         if (!checkInDate) {
             const pathPair = /\/(20\d{2}-\d{2}-\d{2})\/(20\d{2}-\d{2}-\d{2})(?:\/|\?|$)/.exec(parsed.pathname);
             if (pathPair) {
@@ -524,13 +586,19 @@ export function extractDatesFromOtaUrl(otaUrl) {
                     if (checkInDate && !checkOutDate) {
                         checkOutDate = addDaysIso(checkInDate, Number(pathSingle[2]));
                     }
+                } else {
+                    const catchitMatch = /_(\d{2})(\d{2})(20\d{2})(\d{2})(\d{2})(20\d{2})_/.exec(parsed.pathname);
+                    if (catchitMatch) {
+                        checkInDate = toValidIsoDate(Number(catchitMatch[3]), Number(catchitMatch[2]), Number(catchitMatch[1]));
+                        checkOutDate = checkOutDate ?? toValidIsoDate(Number(catchitMatch[6]), Number(catchitMatch[5]), Number(catchitMatch[4]));
+                    }
                 }
             }
         }
 
-        // Fallback checkOut computation from nights/duration/los when checkIn is known
+        // Fallback checkOut computation from nights/duration/los/nightNb when checkIn is known
         if (checkInDate && !checkOutDate) {
-            for (const durKey of ['nights', 'los', 'duration', 'length_of_stay']) {
+            for (const durKey of ['nights', 'los', 'duration', 'length_of_stay', 'nightNb']) {
                 const rawDur = sp.get(durKey);
                 if (rawDur && /^\d+$/.test(rawDur)) {
                     const computed = addDaysIso(checkInDate, Number(rawDur));
@@ -548,6 +616,213 @@ export function extractDatesFromOtaUrl(otaUrl) {
     }
 
     return { checkInDate: null, checkOutDate: null };
+}
+
+/**
+ * Extracts embedded stay total, tax, fees, before-tax total, and currency from partner `pcurl`/`turl` URLs.
+ * Only parses partners carrying an explicit currency code so cross-currency false comparisons never happen.
+ *
+ * @param {unknown} otaUrl
+ * @returns {{ totalWithTax: number | null, tax: number | null, fees: number | null, beforeTax: number | null, currency: string | null }}
+ */
+export function extractPriceAndTaxFromOtaUrl(otaUrl) {
+    if (typeof otaUrl !== 'string' || otaUrl.trim() === '') {
+        return { totalWithTax: null, tax: null, fees: null, beforeTax: null, currency: null };
+    }
+
+    const parseFiniteNum = (raw) => {
+        if (raw === null || raw === undefined || String(raw).trim() === '') {
+            return null;
+        }
+        const n = Number(String(raw).replace(/,/g, ''));
+        return Number.isFinite(n) && n >= 0 ? n : null;
+    };
+
+    const visitedUrls = unwrapRedirectUrls(otaUrl);
+
+    for (const candidateStr of visitedUrls) {
+        let parsed;
+        try {
+            parsed = new URL(candidateStr, 'https://www.google.com');
+        } catch {
+            continue;
+        }
+        const sp = parsed.searchParams;
+
+        // Check Wego base64 wego_price="USD:959.17:..."
+        const wegoRaw = sp.get('wego_price');
+        if (wegoRaw) {
+            try {
+                const decodedWego = Buffer.from(wegoRaw.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
+                const wMatch = /^([A-Z]{3}):(\d+(?:\.\d+)?):/.exec(decodedWego);
+                if (wMatch) {
+                    const total = parseFiniteNum(wMatch[2]);
+                    if (total !== null) {
+                        return { totalWithTax: total, tax: null, fees: null, beforeTax: null, currency: wMatch[1] };
+                    }
+                }
+            } catch {
+                // ignore
+            }
+        }
+
+        // Determine explicit currency in this partner URL (critical to avoid cross-currency mismatches)
+        let currency = null;
+        for (const currKey of [
+            'selected_currency', 'currency', 'Currency', 'mpg', 'curr',
+            'click_currency', 'currencyCode', 'moneda', 'USER-CURRENCY',
+            'hpa_u_currency', 'user_currency', 'wego_currency',
+        ]) {
+            const c = normalizeCurrencyOptional(sp.get(currKey));
+            if (c) {
+                currency = c;
+                break;
+            }
+        }
+        if (!currency) {
+            continue;
+        }
+
+        let totalWithTax = null;
+        for (const totalKey of [
+            'ext_price_total',
+            'mpf',
+            'br',
+            'PriceTotal',
+            'disp_total',
+            'total',
+            'pdtotal',
+            'priceDisplayedTotal',
+            'hpa_d_total',
+            'click_price_total',
+            'ad-total',
+            'refp',
+            'preferredRate',
+            'price',
+        ]) {
+            const val = parseFiniteNum(sp.get(totalKey));
+            if (val !== null && val > 0) {
+                totalWithTax = val;
+                break;
+            }
+        }
+
+        if (totalWithTax === null) {
+            continue;
+        }
+
+        let tax = null;
+        for (const taxKey of [
+            'ext_price_tax',
+            'mpj',
+            'tf',
+            'PriceTax',
+            'disp_tax',
+            'tax',
+            'pdtax',
+            'priceDisplayedTax',
+            'hpa_d_tax',
+            'price_tax',
+        ]) {
+            const val = parseFiniteNum(sp.get(taxKey));
+            if (val !== null) {
+                tax = val;
+                break;
+            }
+        }
+
+        let fees = 0;
+        for (const feeKey of ['mpr', 'PriceFee', 'fees', 'price_fees']) {
+            const val = parseFiniteNum(sp.get(feeKey));
+            if (val !== null) {
+                fees = val;
+                break;
+            }
+        }
+
+        // Compute beforeTax only when partner broke out a positive tax/fee figure.
+        // Note: on Bluepillow (`fees === tax` sometimes duplicates the same tax+fee bundle), avoid double subtracting!
+        let beforeTax = null;
+        if (tax !== null && tax > 0) {
+            const effectiveFees = (fees > 0 && Math.abs(fees - tax) < 0.02) ? 0 : fees;
+            const rawBefore = totalWithTax - tax - effectiveFees;
+            if (rawBefore > 0 && rawBefore < totalWithTax) {
+                beforeTax = Math.round(rawBefore);
+            }
+        }
+
+        return { totalWithTax, tax, fees, beforeTax, currency };
+    }
+
+    return { totalWithTax: null, tax: null, fees: null, beforeTax: null, currency: null };
+}
+
+/**
+ * Verifies that displayed stay totals match prices embedded in partner `otaUrl` links (same currency).
+ *
+ * @param {Array<{ provider?: string, totalStayWithTax?: number | null, pricePerNight?: number | null, currency?: string | null, otaUrl?: string | null }>} otaRates
+ * @param {{ nights?: number }} [options]
+ */
+export function verifyRateLinkPrices(otaRates, options = {}) {
+    const nights = Number.isInteger(options.nights) && options.nights >= 1 ? options.nights : 1;
+    const list = Array.isArray(otaRates) ? otaRates : [];
+
+    let checkedCount = 0;
+    let matchedCount = 0;
+    const mismatchedLinks = [];
+
+    for (const rate of list) {
+        if (!rate || !rate.otaUrl) {
+            continue;
+        }
+        const displayedTotal = rate.totalStayWithTax ?? (rate.pricePerNight !== null && rate.pricePerNight !== undefined
+            ? Math.round(rate.pricePerNight * nights)
+            : null);
+        if (typeof displayedTotal !== 'number' || !Number.isFinite(displayedTotal) || displayedTotal <= 0) {
+            continue;
+        }
+
+        const linkInfo = extractPriceAndTaxFromOtaUrl(rate.otaUrl);
+        if (linkInfo.totalWithTax === null) {
+            continue;
+        }
+        if (rate.currency && linkInfo.currency && rate.currency !== linkInfo.currency) {
+            continue;
+        }
+
+        checkedCount += 1;
+        const tolerance = Math.max(2, Math.round(displayedTotal * 0.02));
+        if (Math.abs(displayedTotal - linkInfo.totalWithTax) <= tolerance) {
+            matchedCount += 1;
+        } else {
+            mismatchedLinks.push({
+                provider: rate.provider ?? 'unknown',
+                displayedTotal,
+                linkPrice: linkInfo.totalWithTax,
+                currency: rate.currency ?? linkInfo.currency ?? null,
+            });
+        }
+    }
+
+    if (mismatchedLinks.length > 0) {
+        return {
+            verified: false,
+            reason: 'rate_link_price_mismatch',
+            checkedCount,
+            matchedCount,
+            mismatchedCount: mismatchedLinks.length,
+            mismatchedLinks,
+        };
+    }
+
+    return {
+        verified: true,
+        reason: null,
+        checkedCount,
+        matchedCount,
+        mismatchedCount: 0,
+        mismatchedLinks: [],
+    };
 }
 
 /**
@@ -774,9 +1049,18 @@ export function verifySearchPriceDates(items, expectedCheckIn, expectedCheckOut,
 /**
  * @param {unknown} raw
  * @param {string | null} [fallbackCurrency=null]
- * @returns {{ provider: string, price: number | null, price2: number | null, currency: string | null, isOfficial: boolean, otaUrl: string | null } | null}
+ * @param {number} [nights=1]
+ * @returns {{
+ *   provider: string,
+ *   pricePerNight: number | null,
+ *   totalStayWithTax: number | null,
+ *   totalStayBeforeTax: number | null,
+ *   currency: string | null,
+ *   isOfficial: boolean,
+ *   otaUrl: string | null,
+ * } | null}
  */
-function normalizeOtaRateObject(raw, fallbackCurrency = null) {
+function normalizeOtaRateObject(raw, fallbackCurrency = null, nights = 1) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
         return null;
     }
@@ -790,21 +1074,105 @@ function normalizeOtaRateObject(raw, fallbackCurrency = null) {
         return null;
     }
 
+    const stayNights = Number.isInteger(nights) && nights >= 1 ? nights : 1;
+    const otaUrl = normalizeOtaUrl(raw.otaUrl ?? raw.url ?? raw.link ?? raw.clickUrl ?? null);
+    const baseCurr = raw.currency ?? fallbackCurrency;
+
+    // 1. Parse explicit normalized fields if already provided
+    const expPerNight = parsePriceValue(raw.pricePerNight, baseCurr);
+    const expStayWithTax = parsePriceValue(raw.totalStayWithTax, baseCurr);
+    const expStayBeforeTax = parsePriceValue(raw.totalStayBeforeTax, baseCurr);
+
+    // 2. Parse paired DOM labels + prices from Google's .V5vyfc / .QoBrxc spans
+    let domNightlyWithTax = null;
+    let domNightlyBeforeTax = null;
+    let domStayWithTax = null;
+    let domStayBeforeTax = null;
+    let detectedCurr = expPerNight?.currency ?? expStayWithTax?.currency ?? expStayBeforeTax?.currency ?? null;
+
+    if (Array.isArray(raw.labelTexts) && Array.isArray(raw.priceTexts)) {
+        const pairCount = Math.min(raw.labelTexts.length, raw.priceTexts.length);
+        for (let i = 0; i < pairCount; i += 1) {
+            const lbl = String(raw.labelTexts[i] || '').toLowerCase();
+            const parsedP = parsePriceValue(raw.priceTexts[i], baseCurr);
+            if (!parsedP) {
+                continue;
+            }
+            detectedCurr = detectedCurr ?? parsedP.currency;
+            const isWithTax = /\bwith\s+tax|\btaxes?\s*\+\s*fees|\bincl/i.test(lbl) || /\btotal\s+per\s+night\b/i.test(lbl);
+            const isStayTotal = /\bstay\s+total\b/i.test(lbl);
+            const isNightly = /\bnightly\b|\bper\s+night\b/i.test(lbl);
+
+            if (isStayTotal) {
+                if (isWithTax) {
+                    domStayWithTax = domStayWithTax ?? parsedP.amount;
+                } else {
+                    domStayBeforeTax = domStayBeforeTax ?? parsedP.amount;
+                }
+            } else if (isNightly) {
+                if (isWithTax) {
+                    domNightlyWithTax = domNightlyWithTax ?? parsedP.amount;
+                } else {
+                    domNightlyBeforeTax = domNightlyBeforeTax ?? parsedP.amount;
+                }
+            }
+        }
+    }
+
+    // 3. Fallback legacy price/price2 fields (HTML fixtures or batchexecute tuples)
     const rawPrice1 = raw.price ?? raw.nightlyPrice ?? raw.basePrice ?? raw.rate;
     const rawPrice2 = raw.price2 ?? raw.totalPrice ?? raw.taxesIncludedPrice ?? raw.afterTaxPrice ?? null;
-
-    const p1 = parsePriceValue(rawPrice1, raw.currency ?? fallbackCurrency);
+    const p1 = parsePriceValue(rawPrice1, baseCurr);
     const p2 = parsePriceValue(rawPrice2, raw.currency ?? p1?.currency ?? fallbackCurrency);
+    detectedCurr = detectedCurr ?? p1?.currency ?? p2?.currency ?? normalizeCurrencyOptional(fallbackCurrency);
 
-    const price = p1 ? p1.amount : null;
-    const price2 = p2 ? p2.amount : null;
-    const otaUrl = normalizeOtaUrl(raw.otaUrl ?? raw.url ?? raw.link ?? raw.clickUrl ?? null);
+    const p1Amount = p1 ? p1.amount : null;
+    const p2Amount = p2 ? p2.amount : null;
 
-    if (price === null && price2 === null) {
+    // 4. Parse partner URL total & before-tax breakdown when currency matches
+    const urlPriceInfo = otaUrl ? extractPriceAndTaxFromOtaUrl(otaUrl) : { totalWithTax: null, beforeTax: null, currency: null };
+    const urlCurrMatches = !detectedCurr || !urlPriceInfo.currency || detectedCurr === urlPriceInfo.currency;
+    const urlStayWithTax = urlCurrMatches && urlPriceInfo.totalWithTax !== null ? Math.round(urlPriceInfo.totalWithTax) : null;
+    const urlStayBeforeTax = urlCurrMatches && urlPriceInfo.beforeTax !== null ? urlPriceInfo.beforeTax : null;
+
+    let totalStayWithTax = expStayWithTax?.amount ?? domStayWithTax ?? null;
+    let pricePerNight = expPerNight?.amount ?? domNightlyWithTax ?? null;
+    let totalStayBeforeTax = expStayBeforeTax?.amount ?? domStayBeforeTax ?? null;
+
+    if (totalStayWithTax === null) {
+        if (stayNights === 1) {
+            totalStayWithTax = p2Amount ?? p1Amount ?? pricePerNight ?? urlStayWithTax ?? null;
+        } else if (p1Amount !== null && p2Amount !== null && p2Amount >= p1Amount * (stayNights - 0.5)) {
+            pricePerNight = pricePerNight ?? p1Amount;
+            totalStayWithTax = p2Amount;
+        } else {
+            totalStayWithTax = urlStayWithTax ?? (pricePerNight !== null ? Math.round(pricePerNight * stayNights) : (p1Amount !== null ? Math.round(p1Amount * stayNights) : null));
+        }
+    }
+
+    if (pricePerNight === null) {
+        if (p1Amount !== null && (stayNights === 1 || totalStayWithTax === null || totalStayWithTax >= p1Amount * (stayNights - 0.5))) {
+            pricePerNight = p1Amount;
+        } else if (totalStayWithTax !== null) {
+            pricePerNight = Math.round(totalStayWithTax / stayNights);
+        } else if (domNightlyBeforeTax !== null) {
+            pricePerNight = domNightlyBeforeTax;
+        }
+    }
+
+    if (totalStayBeforeTax === null) {
+        if (domNightlyBeforeTax !== null) {
+            totalStayBeforeTax = Math.round(domNightlyBeforeTax * stayNights);
+        } else if (urlStayBeforeTax !== null) {
+            totalStayBeforeTax = urlStayBeforeTax;
+        }
+    }
+
+    if (pricePerNight === null && totalStayWithTax === null && totalStayBeforeTax === null) {
         return null;
     }
 
-    const currency = normalizeCurrencyOptional(raw.currency) ?? p1?.currency ?? p2?.currency ?? normalizeCurrencyOptional(fallbackCurrency);
+    const currency = normalizeCurrencyOptional(raw.currency) ?? detectedCurr ?? normalizeCurrencyOptional(fallbackCurrency);
     const isOfficial = Boolean(
         raw.isOfficial === true
         || raw.official === true
@@ -814,8 +1182,9 @@ function normalizeOtaRateObject(raw, fallbackCurrency = null) {
 
     return {
         provider,
-        price,
-        price2,
+        pricePerNight,
+        totalStayWithTax,
+        totalStayBeforeTax,
         currency,
         isOfficial,
         otaUrl,
@@ -1162,7 +1531,7 @@ function extractPositionalPrices(arr) {
  * Checks whether a positional array looks like an OTA offer tuple.
  *
  * @param {unknown[]} arr
- * @returns {{ provider: string, price: number | null, price2: number | null, currency: string | null, isOfficial: boolean, otaUrl: string | null } | null}
+ * @returns {{ provider: string, pricePerNight: number | null, totalStayWithTax: number | null, totalStayBeforeTax: number | null, currency: string | null, isOfficial: boolean, otaUrl: string | null } | null}
  */
 function tryParsePositionalOtaTuple(arr) {
     if (!Array.isArray(arr) || arr.length < 2 || arr.length > 16) {
@@ -1210,8 +1579,9 @@ function tryParsePositionalOtaTuple(arr) {
 
     return {
         provider,
-        price: prices[0].amount,
-        price2: prices[1] ? prices[1].amount : null,
+        pricePerNight: prices[0].amount,
+        totalStayWithTax: prices[1] ? prices[1].amount : null,
+        totalStayBeforeTax: null,
         currency: prices[0].currency ?? prices[1]?.currency ?? null,
         isOfficial,
         otaUrl,
@@ -1442,16 +1812,20 @@ function deduplicateOtaRates(rates) {
         if (!rate || typeof rate.provider !== 'string') {
             continue;
         }
-        const key = rate.price !== null
-            ? `${rate.provider.toLowerCase()}|${rate.isOfficial ? '1' : '0'}|${rate.price}`
-            : `${rate.provider.toLowerCase()}|${rate.isOfficial ? '1' : '0'}||${rate.price2 ?? ''}`;
+        const nightVal = rate.pricePerNight ?? null;
+        const stayVal = rate.totalStayWithTax ?? null;
+        const key = nightVal !== null
+            ? `${rate.provider.toLowerCase()}|${rate.isOfficial ? '1' : '0'}|${nightVal}`
+            : `${rate.provider.toLowerCase()}|${rate.isOfficial ? '1' : '0'}||${stayVal ?? ''}`;
         const existing = byKey.get(key);
         if (!existing) {
             byKey.set(key, rate);
         } else {
             byKey.set(key, {
                 ...existing,
-                price2: existing.price2 ?? rate.price2 ?? null,
+                pricePerNight: existing.pricePerNight ?? rate.pricePerNight ?? null,
+                totalStayWithTax: existing.totalStayWithTax ?? rate.totalStayWithTax ?? null,
+                totalStayBeforeTax: existing.totalStayBeforeTax ?? rate.totalStayBeforeTax ?? null,
                 currency: existing.currency ?? rate.currency ?? null,
                 otaUrl: existing.otaUrl ?? rate.otaUrl ?? null,
             });
@@ -1459,8 +1833,8 @@ function deduplicateOtaRates(rates) {
     }
 
     return [...byKey.values()].sort((a, b) => {
-        const pa = a.price ?? a.price2 ?? Number.POSITIVE_INFINITY;
-        const pb = b.price ?? b.price2 ?? Number.POSITIVE_INFINITY;
+        const pa = a.pricePerNight ?? a.totalStayWithTax ?? Number.POSITIVE_INFINITY;
+        const pb = b.pricePerNight ?? b.totalStayWithTax ?? Number.POSITIVE_INFINITY;
         if (pa !== pb) {
             return pa - pb;
         }
@@ -1813,6 +2187,7 @@ function parseEntityHtmlFixture(html) {
 
     if (items.length === 0) {
         const clkRe = /<a\b([^>]*href=["']([^"']*\/travel\/lodging\/clk[^"']*)["'][^>]*)>([\s\S]*?)<\/a>/gi;
+        const byOfferKey = new Map();
         while ((match = clkRe.exec(html)) !== null) {
             const attrs = match[1];
             const href = match[2];
@@ -1829,15 +2204,21 @@ function parseEntityHtmlFixture(html) {
                 || textParts.some((t) => /\bofficial\s*(?:site|website)?\b/i.test(t));
 
             if (isValidBookingProvider(provider) && uniquePrices.length > 0) {
-                items.push({
+                const cand = {
                     provider,
                     price: uniquePrices[0],
                     price2: uniquePrices.length > 1 ? uniquePrices[uniquePrices.length - 1] : null,
                     isOfficial,
                     otaUrl: href,
-                });
+                };
+                const key = `${provider.toLowerCase()}|${isOfficial ? '1' : '0'}`;
+                const existing = byOfferKey.get(key);
+                if (!existing || (!existing.price2 && cand.price2)) {
+                    byOfferKey.set(key, cand);
+                }
             }
         }
+        items.push(...byOfferKey.values());
     }
 
     return { items, observedContext };
@@ -1943,18 +2324,22 @@ export function extractEntityOtaRates(records, options = {}) {
         };
     }
 
+    const stayNights = computeStayNights(checkInDate, checkOutDate);
     const normalizedRates = rawRates
-        .map((item) => normalizeOtaRateObject(item, fallbackCurrency))
+        .map((item) => normalizeOtaRateObject(item, fallbackCurrency, stayNights))
         .filter(Boolean);
 
     const otaRates = deduplicateOtaRates(normalizedRates);
     const { bestPrice, officialPrice } = computeRateSummaries(otaRates);
     const stayCheck = verifyStayContext({ checkInDate, checkOutDate, adults }, wrapperContext);
     const rateLinkStats = verifyRateLinkDates(otaRates, checkInDate, checkOutDate, { requireRateLinkDates });
-    const dateVerified = stayCheck.dateVerified && rateLinkStats.verified;
+    const rateLinkPriceStats = verifyRateLinkPrices(otaRates, { nights: stayNights });
+    const dateVerified = stayCheck.dateVerified && rateLinkStats.verified && rateLinkPriceStats.verified;
     const dateFailureReason = !stayCheck.dateVerified
         ? stayCheck.reason
-        : (!rateLinkStats.verified ? rateLinkStats.reason : null);
+        : (!rateLinkStats.verified
+            ? rateLinkStats.reason
+            : (!rateLinkPriceStats.verified ? rateLinkPriceStats.reason : null));
 
     const isListPage = explicitListPage
         || (otaRates.length === 0 && (explicitDetailFalse || sawResultsHeading || searchCardsCount > 0));
@@ -1967,6 +2352,7 @@ export function extractEntityOtaRates(records, options = {}) {
         dateFailureReason,
         isListPage,
         rateLinkStats,
+        rateLinkPriceStats,
         otaRates,
         bestPrice,
         officialPrice,
@@ -1974,7 +2360,7 @@ export function extractEntityOtaRates(records, options = {}) {
 }
 
 /**
- * @param {Array<{ price: number | null, price2: number | null, isOfficial: boolean }>} otaRates
+ * @param {Array<{ pricePerNight: number | null, totalStayWithTax: number | null, isOfficial: boolean }>} otaRates
  * @returns {{ bestPrice: number | null, officialPrice: number | null }}
  */
 function computeRateSummaries(otaRates) {
@@ -1982,7 +2368,7 @@ function computeRateSummaries(otaRates) {
     let officialPrice = null;
 
     for (const rate of otaRates) {
-        const val = rate.price ?? rate.price2;
+        const val = rate.pricePerNight ?? rate.totalStayWithTax;
         if (typeof val !== 'number' || !Number.isFinite(val)) {
             continue;
         }
@@ -2088,8 +2474,9 @@ export function mergeExtractionResults({
     }
 
     // Entity OTA rate-parity mode
-    const rpcRates = extractRpcRateList(rpcItems);
-    const domRates = extractDomRateList(domItems);
+    const stayNights = computeStayNights(dateContext?.checkInDate, dateContext?.checkOutDate);
+    const rpcRates = extractRpcRateList(rpcItems, stayNights);
+    const domRates = extractDomRateList(domItems, stayNights);
     const mergedRates = mergeOtaRateLists(rpcRates, domRates);
     const sourceUsed = determineSourceUsed(rpcRates.length > 0, domRates.length > 0);
 
@@ -2150,6 +2537,30 @@ export function mergeExtractionResults({
             reason: !linkDateCheck.verified
                 ? (linkDateCheck.reason || 'rate_link_date_mismatch')
                 : 'unverified_dates',
+            mode,
+            sourceUsed,
+            dateVerified: false,
+            hotelName,
+            entityId,
+            otaRates: [],
+            bestPrice: null,
+            officialPrice: null,
+            rejectedCount: mergedRates.length,
+            mismatchDetails,
+        };
+    }
+
+    const linkPriceCheck = verifyRateLinkPrices(mergedRates, { nights: stayNights });
+    if (!linkPriceCheck.verified) {
+        const mismatchDetails = linkPriceCheck.mismatchedLinks.map((m) => ({
+            name: m.provider,
+            expectedPrice: m.displayedTotal,
+            decodedPrice: m.linkPrice,
+            currency: m.currency ?? null,
+        }));
+        return {
+            valid: false,
+            reason: linkPriceCheck.reason || 'rate_link_price_mismatch',
             mode,
             sourceUsed,
             dateVerified: false,
@@ -2267,14 +2678,14 @@ function extractDomHotelList(domItems) {
 /**
  * @param {unknown} rpcItems
  */
-function extractRpcRateList(rpcItems) {
+function extractRpcRateList(rpcItems, nights = 1) {
     if (Array.isArray(rpcItems)) {
         const rates = [];
         for (const item of rpcItems) {
             if (item && Array.isArray(item.otaRates)) {
-                rates.push(...item.otaRates);
+                rates.push(...item.otaRates.map((r) => normalizeOtaRateObject(r, null, nights)).filter(Boolean));
             } else {
-                const normalized = normalizeOtaRateObject(item);
+                const normalized = normalizeOtaRateObject(item, null, nights);
                 if (normalized) {
                     rates.push(normalized);
                 }
@@ -2284,10 +2695,10 @@ function extractRpcRateList(rpcItems) {
     }
     if (rpcItems && typeof rpcItems === 'object') {
         if (Array.isArray(rpcItems.otaRates)) {
-            return deduplicateOtaRates(rpcItems.otaRates.map((r) => normalizeOtaRateObject(r)).filter(Boolean));
+            return deduplicateOtaRates(rpcItems.otaRates.map((r) => normalizeOtaRateObject(r, null, nights)).filter(Boolean));
         }
         if (Array.isArray(rpcItems.hotels) && rpcItems.hotels[0]?.otaRates) {
-            return deduplicateOtaRates(rpcItems.hotels[0].otaRates.map((r) => normalizeOtaRateObject(r)).filter(Boolean));
+            return deduplicateOtaRates(rpcItems.hotels[0].otaRates.map((r) => normalizeOtaRateObject(r, null, nights)).filter(Boolean));
         }
     }
     return [];
@@ -2295,13 +2706,14 @@ function extractRpcRateList(rpcItems) {
 
 /**
  * @param {unknown} domItems
+ * @param {number} [nights=1]
  */
-function extractDomRateList(domItems) {
+function extractDomRateList(domItems, nights = 1) {
     if (Array.isArray(domItems)) {
-        return deduplicateOtaRates(domItems.map((r) => normalizeOtaRateObject(r)).filter(Boolean));
+        return deduplicateOtaRates(domItems.map((r) => normalizeOtaRateObject(r, null, nights)).filter(Boolean));
     }
     if (domItems && typeof domItems === 'object' && Array.isArray(domItems.otaRates)) {
-        return deduplicateOtaRates(domItems.otaRates.map((r) => normalizeOtaRateObject(r)).filter(Boolean));
+        return deduplicateOtaRates(domItems.otaRates.map((r) => normalizeOtaRateObject(r, null, nights)).filter(Boolean));
     }
     return [];
 }
@@ -2375,8 +2787,9 @@ function mergeOtaRateLists(rpcRates, domRates) {
         if (existing) {
             byProvider.set(key, {
                 ...existing,
-                price: existing.price ?? domRate.price ?? null,
-                price2: existing.price2 ?? domRate.price2 ?? null,
+                pricePerNight: existing.pricePerNight ?? domRate.pricePerNight ?? null,
+                totalStayWithTax: existing.totalStayWithTax ?? domRate.totalStayWithTax ?? null,
+                totalStayBeforeTax: existing.totalStayBeforeTax ?? domRate.totalStayBeforeTax ?? null,
                 currency: existing.currency ?? domRate.currency ?? null,
                 otaUrl: existing.otaUrl ?? domRate.otaUrl ?? null,
             });

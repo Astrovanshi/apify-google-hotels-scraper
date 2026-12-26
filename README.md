@@ -46,7 +46,7 @@ Each valid hotel record pushed to the default Dataset includes:
 - `hotelName`, `entityId`, `url`
 - `checkInDate`, `checkOutDate`, `adults`, `currency`
 - `bestPrice`, `officialPrice`
-- `otaRates`: array of `{ provider, price, price2, currency, isOfficial, otaUrl }`
+- `otaRates`: array of `{ provider, pricePerNight, totalStayWithTax, totalStayBeforeTax, currency, isOfficial, otaUrl }`
 - `dateVerified`, `sourceUsed`, `proxyFallback`, `proxyTierReason`, `scrapedAt`
 
 A `RUN_INFO` JSON record in the default Key-Value Store summarizes run `status`, `stats`, `proxyTiersUsed`, `attemptLogs`, and `failures` (plus `screenshotKey` / `htmlKey` on any failed attempt).

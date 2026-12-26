@@ -6,6 +6,7 @@ import {
     extractDatesFromOtaUrl,
     extractDatesFromSearchTs,
     extractEntityOtaRates,
+    extractPriceAndTaxFromOtaUrl,
     extractSearchResultsFromDom,
     isResultsListHeading,
     isValidBookingProvider,
@@ -13,6 +14,7 @@ import {
     parseBatchexecutePayloads,
     parsePriceValue,
     verifyRateLinkDates,
+    verifyRateLinkPrices,
     verifySearchPriceDates,
     verifyStayContext,
 } from '../src/extractor.js';
@@ -120,16 +122,18 @@ test('parseBatchexecutePayloads handles XSSI prefix, nested wrb.fr frames, and m
     assert.deepEqual(parsed.otaRates, [
         {
             provider: 'Booking.com',
-            price: 450,
-            price2: 532,
+            pricePerNight: 450,
+            totalStayWithTax: 532,
+            totalStayBeforeTax: null,
             currency: 'USD',
             isOfficial: false,
             otaUrl: 'https://www.booking.com/hotel/us/the-plaza.html',
         },
         {
             provider: 'Fairmont Official',
-            price: 475,
-            price2: null,
+            pricePerNight: 475,
+            totalStayWithTax: null,
+            totalStayBeforeTax: null,
             currency: 'USD',
             isOfficial: true,
             otaUrl: 'https://www.theplazany.com/',
@@ -145,7 +149,7 @@ test('parseBatchexecutePayloads handles XSSI prefix, nested wrb.fr frames, and m
     assert.equal(objOfferParsed.hotels.length, 0);
     assert.equal(objOfferParsed.otaRates.length, 1);
     assert.equal(objOfferParsed.otaRates[0].provider, 'Agoda');
-    assert.equal(objOfferParsed.otaRates[0].price, 199);
+    assert.equal(objOfferParsed.otaRates[0].pricePerNight, 199);
 });
 
 test('extractSearchResultsFromDom deduplicates rows, enforces maxHotelsPerQuery, sets otaRates: [], and guards dates', () => {
@@ -347,6 +351,8 @@ test('mergeExtractionResults prioritizes RPC, falls back to DOM, and blocks empt
     assert.equal(entityMerged.valid, true);
     assert.equal(entityMerged.bestPrice, 205);
     assert.equal(entityMerged.officialPrice, 220);
+    assert.equal(entityMerged.otaRates[0].pricePerNight, 205);
+    assert.equal(entityMerged.otaRates[0].totalStayWithTax, 820);
     assert.equal(entityMerged.otaRates[0].otaUrl, 'https://www.booking.com/alpha');
 
     // Unverified-date guard suppresses items so wrong-date rates are never emitted as valid
@@ -483,7 +489,8 @@ test('Slice 4 regression: decodeEntityIdFromQs, Number of travelers matching, an
     assert.equal(parsedEntity.bestPrice, 105);
     assert.equal(parsedEntity.officialPrice, 120);
     assert.equal(parsedEntity.otaRates[0].provider, 'Traveluro');
-    assert.equal(parsedEntity.otaRates[0].price2, 218);
+    assert.equal(parsedEntity.otaRates[0].pricePerNight, 105);
+    assert.equal(parsedEntity.otaRates[0].totalStayWithTax, 218);
     assert.equal(parsedEntity.otaRates[0].otaUrl, 'https://www.google.com/travel/lodging/clk?pc=def456');
     assert.equal(parsedEntity.otaRates[1].isOfficial, true);
 });
@@ -731,4 +738,146 @@ test('Search mode verifies price dates from ts= protobuf and rejects input-box-o
         { checkInDate: '2026-12-31', checkOutDate: '2027-01-01', adults: 2, requirePriceDates: true },
     );
     assert.equal(validRows[0].dateVerified, true);
+});
+
+test('pricePerNight, totalStayWithTax, totalStayBeforeTax (1 and 4 nights), nested redirect URL dates, and rate_link_price_mismatch', () => {
+    // 1. Nested redirect date extraction (Koddi/Accor destinationURL, Vio/Etrip turl, Traveloka spec, ixigo DDMMYYYY, Catchit path)
+    assert.deepEqual(
+        extractDatesFromOtaUrl('/travel/lodging/clk?pcurl=https%3A%2F%2Ftravel-productads.koddi.com%2FPropertyAdvocateAPI%2FClickRedirect%3FdestinationURL%3Dhttps%253A%252F%252Fall.accor.com%252Flien_externe.svlt%253FdayIn%253D10%2526monthIn%253D02%2526yearIn%253D2027%2526nightNb%253D4'),
+        { checkInDate: '2027-02-10', checkOutDate: '2027-02-14' },
+    );
+    assert.deepEqual(
+        extractDatesFromOtaUrl('/travel/lodging/clk?pcurl=https%3A%2F%2Fdeals.vio.com%2F%3Fturl%3Dhttps%253A%252F%252Fwww.vio.com%252FHotel%252FSearch%253FcheckIn%253D2027-02-10%2526checkOut%253D2027-02-14'),
+        { checkInDate: '2027-02-10', checkOutDate: '2027-02-14' },
+    );
+    assert.deepEqual(
+        extractDatesFromOtaUrl('/travel/lodging/clk?pcurl=https%3A%2F%2Fwww.traveloka.com%2Fen-en%2Fhotel%2Fsearch%3Fspec%3D10-02-2027.14-02-2027.4.1.HOTEL_GEO'),
+        { checkInDate: '2027-02-10', checkOutDate: '2027-02-14' },
+    );
+    assert.deepEqual(
+        extractDatesFromOtaUrl('/travel/lodging/clk?pcurl=https%3A%2F%2Fwww.ixigo.com%2Fhotels%2F64981%2Fdetails%3FcheckinDate%3D10022027%26checkoutDate%3D14022027'),
+        { checkInDate: '2027-02-10', checkOutDate: '2027-02-14' },
+    );
+    assert.deepEqual(
+        extractDatesFromOtaUrl('/travel/lodging/clk?pcurl=https%3A%2F%2Fwww.catchit.com%2Ftracking%2FA6-6524-HO-7362_1002202714022027_303600_1500_payclick%2Fhoteles%2F7362-0_x'),
+        { checkInDate: '2027-02-10', checkOutDate: '2027-02-14' },
+    );
+
+    // 2. 4-night extraction computes pricePerNight, totalStayWithTax, and totalStayBeforeTax cleanly
+    const booking4NUrl = '/travel/lodging/clk?pcurl=https%3A%2F%2Fwww.booking.com%2Fsearchresults.en.html%3Fcheckin%3D2027-02-10%26checkout%3D2027-02-14%26selected_currency%3DUSD%26ext_price_total%3D806.00%26ext_price_tax%3D115.78';
+    const expedia4NUrl = '/travel/lodging/clk?pcurl=https%3A%2F%2Fwww.expedia.co.in%2FHotel-Search%3FstartDate%3D2027-02-10%26endDate%3D2027-02-14%26mpg%3DUSD%26mpf%3D806.64%26mpj%3D115.87%26mpr%3D0.00';
+
+    assert.deepEqual(extractPriceAndTaxFromOtaUrl(booking4NUrl), {
+        totalWithTax: 806,
+        tax: 115.78,
+        fees: 0,
+        beforeTax: 690,
+        currency: 'USD',
+    });
+
+    const fourNightEntity = extractEntityOtaRates(
+        {
+            hotelName: 'Hilton Garden Inn Queens/JFK Airport',
+            entityId: 'ChgIpu2Dz5-V9sCEARoLL2cvMXRrYjYwZ2IQAQ',
+            pageContext: { displayedCheckIn: 'Wed, Feb 10', displayedCheckOut: 'Sun, Feb 14', displayedAdults: '2' },
+            otaRates: [
+                {
+                    provider: 'Booking.com',
+                    labelTexts: ['Total per night', 'Nightly price with taxes + fees', 'Nightly price with taxes + fees', 'Stay total with taxes + fees'],
+                    priceTexts: ['$202', '$202', '$202', '$806'],
+                    otaUrl: booking4NUrl,
+                },
+                {
+                    provider: 'Expedia.co.in',
+                    labelTexts: ['Total per night', 'Nightly price with taxes + fees', 'Nightly price with taxes + fees', 'Stay total with taxes + fees'],
+                    priceTexts: ['$202', '$202', '$202', '$807'],
+                    otaUrl: expedia4NUrl,
+                },
+            ],
+        },
+        { checkInDate: '2027-02-10', checkOutDate: '2027-02-14', adults: 2, currency: 'USD', requireRateLinkDates: true },
+    );
+    assert.equal(fourNightEntity.dateVerified, true);
+    assert.equal(fourNightEntity.otaRates[0].pricePerNight, 202);
+    assert.equal(fourNightEntity.otaRates[0].totalStayWithTax, 806);
+    assert.equal(fourNightEntity.otaRates[0].totalStayBeforeTax, 690);
+    assert.equal('price' in fourNightEntity.otaRates[0], false);
+    assert.equal('price2' in fourNightEntity.otaRates[0], false);
+    assert.equal(fourNightEntity.otaRates[1].totalStayWithTax, 807);
+    assert.equal(fourNightEntity.otaRates[1].totalStayBeforeTax, 691);
+
+    // 3. 1-night extraction computes pricePerNight == totalStayWithTax and totalStayBeforeTax from tax breakdown
+    const booking1NUrl = '/travel/lodging/clk?pcurl=https%3A%2F%2Fwww.booking.com%2Fsearchresults.en.html%3Fcheckin%3D2027-02-10%26checkout%3D2027-02-11%26selected_currency%3DUSD%26ext_price_total%3D973.10%26ext_price_tax%3D162.21';
+    const oneNightEntity = extractEntityOtaRates(
+        {
+            hotelName: 'The Savoy',
+            entityId: 'ChUIqbjvp9r_u_oVGgkvbS8wMjIyMGQQAQ',
+            pageContext: { displayedCheckIn: 'Wed, Feb 10', displayedCheckOut: 'Thu, Feb 11', displayedAdults: '2' },
+            otaRates: [
+                {
+                    provider: 'Booking.com',
+                    labelTexts: ['Total per night', 'Nightly price with taxes + fees', 'Nightly price with taxes + fees', 'Stay total with taxes + fees'],
+                    priceTexts: ['$973', '$973', '$973', '$973'],
+                    otaUrl: booking1NUrl,
+                },
+            ],
+        },
+        { checkInDate: '2027-02-10', checkOutDate: '2027-02-11', adults: 2, currency: 'USD', requireRateLinkDates: true },
+    );
+    assert.equal(oneNightEntity.dateVerified, true);
+    assert.equal(oneNightEntity.otaRates[0].pricePerNight, 973);
+    assert.equal(oneNightEntity.otaRates[0].totalStayWithTax, 973);
+    assert.equal(oneNightEntity.otaRates[0].totalStayBeforeTax, 811);
+
+    // 4. Rate-link price mismatch fails closed even when dates match!
+    const priceMismatchUrl = '/travel/lodging/clk?pcurl=https%3A%2F%2Fwww.booking.com%2Fsearchresults.en.html%3Fcheckin%3D2027-02-10%26checkout%3D2027-02-14%26selected_currency%3DUSD%26ext_price_total%3D250.00%26ext_price_tax%3D35.00';
+    const mismatchDom = extractEntityOtaRates(
+        {
+            hotelName: 'The Savoy',
+            entityId: 'ChUIqbjvp9r_u_oVGgkvbS8wMjIyMGQQAQ',
+            pageContext: { displayedCheckIn: 'Wed, Feb 10', displayedCheckOut: 'Sun, Feb 14', displayedAdults: '2' },
+            otaRates: [
+                {
+                    provider: 'Booking.com',
+                    labelTexts: ['Total per night', 'Nightly price with taxes + fees', 'Nightly price with taxes + fees', 'Stay total with taxes + fees'],
+                    priceTexts: ['$857', '$857', '$857', '$3,428'],
+                    otaUrl: priceMismatchUrl,
+                },
+            ],
+        },
+        { checkInDate: '2027-02-10', checkOutDate: '2027-02-14', adults: 2, currency: 'USD', requireRateLinkDates: true },
+    );
+    assert.equal(mismatchDom.dateVerified, false);
+    assert.equal(mismatchDom.dateFailureReason, 'rate_link_price_mismatch');
+
+    const mergedPriceMismatch = mergeExtractionResults({
+        mode: 'entity',
+        domItems: mismatchDom,
+        dateContext: {
+            checkInDate: '2027-02-10',
+            checkOutDate: '2027-02-14',
+            adults: 2,
+            requireRateLinkDates: true,
+            displayedCheckIn: 'Wed, Feb 10',
+            displayedCheckOut: 'Sun, Feb 14',
+            displayedAdults: '2',
+        },
+    });
+    assert.equal(mergedPriceMismatch.valid, false);
+    assert.equal(mergedPriceMismatch.reason, 'rate_link_price_mismatch');
+    assert.deepEqual(mergedPriceMismatch.otaRates, []);
+    assert.deepEqual(mergedPriceMismatch.mismatchDetails, [
+        { name: 'Booking.com', expectedPrice: 3428, decodedPrice: 250, currency: 'USD' },
+    ]);
+
+    // Direct verifyRateLinkPrices cross-currency safety: skips when URL currency differs from displayed currency
+    assert.equal(
+        verifyRateLinkPrices([{
+            provider: 'Booking.com',
+            totalStayWithTax: 973,
+            currency: 'USD',
+            otaUrl: '/travel/lodging/clk?pcurl=https%3A%2F%2Fwww.booking.com%2F%3Fselected_currency%3DINR%26ext_price_total%3D90362',
+        }], { nights: 1 }).verified,
+        true,
+    );
 });
