@@ -50,6 +50,38 @@
         "type": ["number", "null"],
         "description": "Official Site pricePerNight among dateChecked=true OTA offers, or null when unavailable."
       },
+      "cheapestProvider": {
+        "type": ["string", "null"],
+        "description": "Lowest-priced provider among dateChecked=true and priceChecked=true offers on the matching tax basis."
+      },
+      "isUndercut": {
+        "type": ["boolean", "null"],
+        "description": "True when a date+price verified OTA is cheaper than officialPrice on the same tax basis; null if officialPrice is missing."
+      },
+      "undercutAmount": {
+        "type": ["number", "null"],
+        "description": "Per-night savings below officialPrice (0 if not undercut; null if officialPrice is missing)."
+      },
+      "undercutPercent": {
+        "type": ["number", "null"],
+        "description": "Percentage below officialPrice (0 if not undercut; null if officialPrice is missing)."
+      },
+      "previousBestPrice": {
+        "type": ["number", "null"],
+        "description": "Previous bestPrice recorded for this hotel and stay dates in the named price-history store."
+      },
+      "priceChange": {
+        "type": ["number", "null"],
+        "description": "Difference between current bestPrice and previousBestPrice."
+      },
+      "priceChangePercent": {
+        "type": ["number", "null"],
+        "description": "Percentage change between current bestPrice and previousBestPrice."
+      },
+      "previousCheckedAt": {
+        "type": ["string", "null"],
+        "description": "ISO timestamp of the previous stored price check for this hotel and stay dates."
+      },
       "providerCount": {
         "type": "integer",
         "description": "Count of OTA offers whose otaUrl carried verified stay dates (dateChecked=true)."
@@ -111,6 +143,9 @@
           "currency",
           "bestPrice",
           "officialPrice",
+          "cheapestProvider",
+          "isUndercut",
+          "priceChange",
           "providerCount",
           "lowCoverage",
           "dateVerified"
@@ -125,6 +160,9 @@
           "currency": { "label": "Currency", "format": "text" },
           "bestPrice": { "label": "Best Price", "format": "number" },
           "officialPrice": { "label": "Official Price", "format": "number" },
+          "cheapestProvider": { "label": "Cheapest Provider", "format": "text" },
+          "isUndercut": { "label": "Undercut", "format": "boolean" },
+          "priceChange": { "label": "Price Change", "format": "number" },
           "providerCount": { "label": "Verified Providers", "format": "number" },
           "lowCoverage": { "label": "Low Coverage", "format": "boolean" },
           "dateVerified": { "label": "Date Verified", "format": "boolean" }

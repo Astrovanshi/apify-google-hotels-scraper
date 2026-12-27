@@ -14,11 +14,14 @@ import {
     verifyStayContext,
 } from './extractor.js';
 import {
+    PRICE_HISTORY_STORE_NAME,
     buildFailureArtifactKeys,
     buildInitialRequests,
+    buildPriceHistoryKey,
     buildProxyConfigurationOptions,
     buildResidentialRetryRequest,
     computeChargeDecision,
+    computePriceHistoryFields,
     createRunInfoTracker,
     prepareDatasetItems,
     shouldFallbackToResidential,
@@ -839,6 +842,14 @@ export async function runActor(deps = {}) {
         const { initialTier, requests } = buildInitialRequests(validatedInput);
         const residentialRetryQueue = [];
         const dataset = typeof Actor.openDataset === 'function' ? await Actor.openDataset() : Actor;
+        let historyStore = null;
+        if (typeof Actor.openKeyValueStore === 'function') {
+            try {
+                historyStore = await Actor.openKeyValueStore(PRICE_HISTORY_STORE_NAME);
+            } catch (err) {
+                console.warn(`Unable to open named price-history store "${PRICE_HISTORY_STORE_NAME}": ${err instanceof Error ? err.message : String(err)}`);
+            }
+        }
         let attemptCounter = 0;
 
         /**
@@ -1171,7 +1182,39 @@ export async function runActor(deps = {}) {
                             }
                         }
 
-                        const itemsToPush = prepareDatasetItems({ merged, userData });
+                        const scrapedAt = new Date().toISOString();
+                        const entityCurrency = merged.otaRates?.[0]?.currency ?? userData.currency;
+                        const resolvedHotelName = merged.hotelName ?? userData.target;
+                        const resolvedEntityId = merged.entityId ?? null;
+                        const { primaryKey: historyPrimaryKey, fallbackNameKey: historyFallbackKey } = buildPriceHistoryKey({
+                            entityId: resolvedEntityId,
+                            hotelName: resolvedHotelName,
+                            target: userData.target,
+                            checkInDate: userData.checkInDate,
+                            checkOutDate: userData.checkOutDate,
+                            adults: userData.adults,
+                            currency: entityCurrency,
+                        });
+
+                        let previousHistory = null;
+                        if (historyStore && typeof historyStore.getValue === 'function') {
+                            try {
+                                previousHistory = await historyStore.getValue(historyPrimaryKey);
+                                if (!previousHistory && historyFallbackKey) {
+                                    previousHistory = await historyStore.getValue(historyFallbackKey);
+                                }
+                            } catch (err) {
+                                const msg = `Price history read failed (${historyPrimaryKey}): ${err instanceof Error ? err.message : String(err)}`;
+                                if (typeof log?.warning === 'function') {
+                                    log.warning(msg);
+                                } else {
+                                    console.warn(msg);
+                                }
+                            }
+                        }
+
+                        const priceHistory = computePriceHistoryFields(merged.bestPrice, previousHistory, entityCurrency);
+                        const itemsToPush = prepareDatasetItems({ merged, userData, scrapedAt, priceHistory });
                         const chargeDecision = computeChargeDecision({
                             blocked: false,
                             merged,
@@ -1217,6 +1260,34 @@ export async function runActor(deps = {}) {
                         }
 
                         await dataset.pushData(itemsToPush);
+
+                        if (
+                            historyStore
+                            && typeof historyStore.setValue === 'function'
+                            && typeof itemsToPush[0]?.bestPrice === 'number'
+                            && Number.isFinite(itemsToPush[0].bestPrice)
+                        ) {
+                            const historyPayload = {
+                                bestPrice: itemsToPush[0].bestPrice,
+                                currency: itemsToPush[0].currency,
+                                hotelName: itemsToPush[0].hotelName,
+                                entityId: itemsToPush[0].entityId,
+                                checkInDate: itemsToPush[0].checkInDate,
+                                checkOutDate: itemsToPush[0].checkOutDate,
+                                adults: itemsToPush[0].adults,
+                                checkedAt: itemsToPush[0].scrapedAt,
+                            };
+                            try {
+                                await historyStore.setValue(historyPrimaryKey, historyPayload);
+                            } catch (err) {
+                                const msg = `Price history write failed (${historyPrimaryKey}): ${err instanceof Error ? err.message : String(err)}`;
+                                if (typeof log?.warning === 'function') {
+                                    log.warning(msg);
+                                } else {
+                                    console.warn(msg);
+                                }
+                            }
+                        }
 
                         let chargeLimitReached = false;
                         if (typeof Actor.charge === 'function') {

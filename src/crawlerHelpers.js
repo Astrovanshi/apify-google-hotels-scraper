@@ -1,9 +1,110 @@
+import { createHash } from 'node:crypto';
 import {
     InputValidationError,
     buildEntityUrl,
     isGoogleEntityId,
     resolveProxyTier,
 } from './proxyConfig.js';
+
+export const PRICE_HISTORY_STORE_NAME = 'google-hotels-rate-history';
+
+function round2(value) {
+    return Math.round(value * 100) / 100;
+}
+
+/**
+ * Builds an Apify-KVS-safe deterministic key (`[a-zA-Z0-9._-]+`, <= 256 chars)
+ * scoped to hotel identity + stay dates + currency + occupancy.
+ *
+ * @param {{
+ *   entityId?: string | null,
+ *   hotelName?: string | null,
+ *   target?: string | null,
+ *   checkInDate: string,
+ *   checkOutDate: string,
+ *   adults?: number,
+ *   currency?: string,
+ * }} params
+ * @returns {{ primaryKey: string, fallbackNameKey: string | null }}
+ */
+export function buildPriceHistoryKey({
+    entityId = null,
+    hotelName = null,
+    target = null,
+    checkInDate,
+    checkOutDate,
+    adults = 2,
+    currency = 'USD',
+}) {
+    const rawName = String(hotelName || target || 'hotel').trim();
+    const normalizedName = rawName.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    const slug = (rawName.replace(/[^a-zA-Z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'hotel').toLowerCase();
+    const curr = String(currency || 'USD').trim().toUpperCase();
+    const occ = Number.isInteger(adults) && adults >= 1 ? adults : 2;
+    const makeKey = (identity) => {
+        const hash = createHash('sha256')
+            .update(`${identity}|${checkInDate}|${checkOutDate}|${curr}|${occ}`)
+            .digest('hex')
+            .slice(0, 16);
+        return `ph_${slug}_${hash}`;
+    };
+
+    const nameKey = makeKey(`name:${normalizedName}`);
+    if (entityId && typeof entityId === 'string' && entityId.trim() !== '') {
+        return {
+            primaryKey: makeKey(`entity:${entityId.trim()}`),
+            fallbackNameKey: normalizedName ? nameKey : null,
+        };
+    }
+
+    return {
+        primaryKey: nameKey,
+        fallbackNameKey: null,
+    };
+}
+
+/**
+ * Computes price-history delta fields from the current bestPrice and a previous KVS snapshot.
+ *
+ * @param {number | null | undefined} currentBestPrice
+ * @param {{ bestPrice?: unknown, currency?: string, checkedAt?: unknown } | null | undefined} previousRecord
+ * @param {string} [currentCurrency]
+ * @returns {{ previousBestPrice: number | null, priceChange: number | null, priceChangePercent: number | null, previousCheckedAt: string | null }}
+ */
+export function computePriceHistoryFields(currentBestPrice, previousRecord, currentCurrency) {
+    if (
+        !previousRecord
+        || typeof previousRecord !== 'object'
+        || typeof previousRecord.bestPrice !== 'number'
+        || !Number.isFinite(previousRecord.bestPrice)
+        || typeof currentBestPrice !== 'number'
+        || !Number.isFinite(currentBestPrice)
+        || (currentCurrency && previousRecord.currency && String(previousRecord.currency).toUpperCase() !== String(currentCurrency).toUpperCase())
+    ) {
+        return {
+            previousBestPrice: null,
+            priceChange: null,
+            priceChangePercent: null,
+            previousCheckedAt: null,
+        };
+    }
+
+    const previousBestPrice = previousRecord.bestPrice;
+    const priceChange = round2(currentBestPrice - previousBestPrice);
+    const priceChangePercent = previousBestPrice > 0
+        ? round2((priceChange / previousBestPrice) * 100)
+        : null;
+    const previousCheckedAt = typeof previousRecord.checkedAt === 'string' && previousRecord.checkedAt
+        ? previousRecord.checkedAt
+        : null;
+
+    return {
+        previousBestPrice,
+        priceChange,
+        priceChangePercent,
+        previousCheckedAt,
+    };
+}
 
 /**
  * Builds deterministic initial Crawlee request descriptors from validated Actor input.
@@ -151,10 +252,16 @@ export function buildResidentialRetryRequest(request, nextTier) {
  *   merged: Record<string, any> | null,
  *   userData: Record<string, any>,
  *   scrapedAt?: string,
+ *   priceHistory?: {
+ *     previousBestPrice?: number | null,
+ *     priceChange?: number | null,
+ *     priceChangePercent?: number | null,
+ *     previousCheckedAt?: string | null,
+ *   } | null,
  * }} params
  * @returns {Array<Record<string, any>>}
  */
-export function prepareDatasetItems({ merged, userData, scrapedAt = new Date().toISOString() }) {
+export function prepareDatasetItems({ merged, userData, scrapedAt = new Date().toISOString(), priceHistory = null }) {
     if (!merged || merged.valid !== true) {
         return [];
     }
@@ -199,6 +306,14 @@ export function prepareDatasetItems({ merged, userData, scrapedAt = new Date().t
                 currency: merged.otaRates[0]?.currency ?? userData.currency,
                 bestPrice: merged.bestPrice,
                 officialPrice: merged.officialPrice,
+                cheapestProvider: merged.cheapestProvider ?? null,
+                isUndercut: merged.isUndercut ?? null,
+                undercutAmount: merged.undercutAmount ?? null,
+                undercutPercent: merged.undercutPercent ?? null,
+                previousBestPrice: priceHistory?.previousBestPrice ?? null,
+                priceChange: priceHistory?.priceChange ?? null,
+                priceChangePercent: priceHistory?.priceChangePercent ?? null,
+                previousCheckedAt: priceHistory?.previousCheckedAt ?? null,
                 providerCount: dateCheckedCount,
                 lowCoverage: dateCheckedCount < 3,
                 otaRates: merged.otaRates,

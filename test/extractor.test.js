@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+    computeParityMetrics,
     decodeEntityIdFromQs,
     detectPageBlock,
     extractDatesFromOtaUrl,
@@ -1115,4 +1116,108 @@ test('extractDatesFromOtaUrl reads partner formats seen in cloud run', () => {
         extractPriceAndTaxFromOtaUrl(wrap('https://deals.tripening.com/en-us/searches/?checkin=2027-02-10&checkout=2027-02-14&quoted_price=806.61&quoted_currency=USD')),
         { totalWithTax: 806.61, tax: null, fees: 0, beforeTax: null, currency: 'USD' },
     );
+});
+
+test('computeParityMetrics uses date+price checked rows on same tax basis and nulls undercut when officialPrice missing', () => {
+    // 1. Standard with_tax undercut: ignores cheaper dateChecked-only or priceChecked=false row (Clicktrip/Kayak)
+    const parityUndercut = computeParityMetrics(
+        [
+            { provider: 'Clicktrip.com', pricePerNight: 120, totalStayWithTax: 120, totalStayBeforeTax: null, isOfficial: false, dateChecked: false, priceChecked: false },
+            { provider: 'KAYAK.com', pricePerNight: 135, totalStayWithTax: 135, totalStayBeforeTax: null, isOfficial: false, dateChecked: true, priceChecked: false },
+            { provider: 'BeforeTaxOnlyOTA', pricePerNight: null, totalStayWithTax: null, totalStayBeforeTax: 125, isOfficial: false, dateChecked: true, priceChecked: true },
+            { provider: 'Super.com', pricePerNight: 143, totalStayWithTax: 143, totalStayBeforeTax: 122, isOfficial: false, dateChecked: true, priceChecked: true },
+            { provider: 'Hilton Garden Inn Queens/JFK Airport', pricePerNight: 168, totalStayWithTax: 168, totalStayBeforeTax: 144, isOfficial: true, dateChecked: true, priceChecked: true },
+        ],
+        { officialPrice: 168, nights: 1 },
+    );
+    assert.deepStrictEqual(parityUndercut, {
+        cheapestProvider: 'Super.com',
+        isUndercut: true,
+        undercutAmount: 25,
+        undercutPercent: 14.88,
+    });
+
+    // 2. Same tax basis protection: before-tax official ignores with-tax-only OTA lacking totalStayBeforeTax
+    const beforeTaxBasis = computeParityMetrics(
+        [
+            { provider: 'WithTaxOnlyOTA', pricePerNight: 130, totalStayWithTax: 130, totalStayBeforeTax: null, isOfficial: false, dateChecked: true, priceChecked: true },
+            { provider: 'BeforeTaxOTA', pricePerNight: 145, totalStayWithTax: 145, totalStayBeforeTax: 122, isOfficial: false, dateChecked: true, priceChecked: true },
+            { provider: 'Official Direct', pricePerNight: 144, totalStayWithTax: null, totalStayBeforeTax: 144, isOfficial: true, dateChecked: true, priceChecked: true },
+        ],
+        { officialPrice: 144, nights: 1 },
+    );
+    assert.deepStrictEqual(beforeTaxBasis, {
+        cheapestProvider: 'BeforeTaxOTA',
+        isUndercut: true,
+        undercutAmount: 22,
+        undercutPercent: 15.28,
+    });
+
+    // 3. Not undercut when official is cheapest among date+price checked rows
+    const notUndercut = computeParityMetrics(
+        [
+            { provider: 'Official Direct', pricePerNight: 168, totalStayWithTax: 168, totalStayBeforeTax: 144, isOfficial: true, dateChecked: true, priceChecked: true },
+            { provider: 'Expedia.com', pricePerNight: 175, totalStayWithTax: 175, totalStayBeforeTax: 150, isOfficial: false, dateChecked: true, priceChecked: true },
+        ],
+        { officialPrice: 168, nights: 1 },
+    );
+    assert.deepStrictEqual(notUndercut, {
+        cheapestProvider: 'Official Direct',
+        isUndercut: false,
+        undercutAmount: 0,
+        undercutPercent: 0,
+    });
+
+    // 4. Official price missing -> cheapestProvider still resolved from date+price checked rows, undercut fields are null
+    const noOfficial = computeParityMetrics(
+        [
+            { provider: 'müv AI', pricePerNight: 440, totalStayWithTax: 440, isOfficial: false, dateChecked: true, priceChecked: false },
+            { provider: 'Traveluro', pricePerNight: 455, totalStayWithTax: 455, isOfficial: false, dateChecked: true, priceChecked: true },
+        ],
+        { officialPrice: null, nights: 1 },
+    );
+    assert.deepStrictEqual(noOfficial, {
+        cheapestProvider: 'Traveluro',
+        isUndercut: null,
+        undercutAmount: null,
+        undercutPercent: null,
+    });
+
+    // 5. Integration via mergeExtractionResults preserves parity fields
+    const mergedParity = mergeExtractionResults({
+        mode: 'entity',
+        domItems: {
+            hotelName: 'Hilton Garden Inn Queens/JFK Airport',
+            entityId: 'ChYI1234567890abcdef',
+            otaRates: [
+                {
+                    provider: 'Super.com',
+                    labelTexts: ['Total per night', 'Stay total with taxes + fees'],
+                    priceTexts: ['$143', '$143'],
+                    otaUrl: '/travel/lodging/clk?pcurl=https%3A%2F%2Fwww.super.com%2Ftravel%2Ftransition%2F%3Fdisplay_currency%3DUSD%26display_all_inclusive_price%3D143.00%26checkin_at%3D2027-01-25%26checkout_at%3D2027-01-26',
+                },
+                {
+                    provider: 'Hilton Garden Inn Queens/JFK Airport',
+                    isOfficial: true,
+                    labelTexts: ['Total per night', 'Stay total with taxes + fees'],
+                    priceTexts: ['$168', '$168'],
+                    otaUrl: '/travel/lodging/clk?pcurl=https%3A%2F%2Flinkcenterus.derbysoftca.com%2Fdplatform-linkcenter%2Fbooking.htm%3FcheckInDate%3D2027-01-25%26checkOutDate%3D2027-01-26%26currency%3DUSD%26price%3D168.00',
+                },
+            ],
+        },
+        dateContext: {
+            checkInDate: '2027-01-25',
+            checkOutDate: '2027-01-26',
+            adults: 2,
+            requireRateLinkDates: true,
+            displayedCheckIn: 'Mon, Jan 25',
+            displayedCheckOut: 'Tue, Jan 26',
+            displayedAdults: '2',
+        },
+    });
+    assert.equal(mergedParity.valid, true);
+    assert.equal(mergedParity.cheapestProvider, 'Super.com');
+    assert.equal(mergedParity.isUndercut, true);
+    assert.equal(mergedParity.undercutAmount, 25);
+    assert.equal(mergedParity.undercutPercent, 14.88);
 });

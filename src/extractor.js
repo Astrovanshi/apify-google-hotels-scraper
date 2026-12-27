@@ -2500,6 +2500,7 @@ export function extractEntityOtaRates(records, options = {}) {
     });
     const otaRates = rowFilter.verified ? rowFilter.verifiedRates : [];
     const { bestPrice, officialPrice } = computeRateSummaries(otaRates);
+    const parity = computeParityMetrics(otaRates, { officialPrice, nights: stayNights });
     const dateCheckedCount = otaRates.filter((r) => r.dateChecked === true).length;
     const dateVerified = stayCheck.dateVerified && rowFilter.verified;
     const dateFailureReason = !stayCheck.dateVerified
@@ -2522,6 +2523,7 @@ export function extractEntityOtaRates(records, options = {}) {
         lowCoverage: dateCheckedCount < 3,
         bestPrice,
         officialPrice,
+        ...parity,
     };
 }
 
@@ -2552,6 +2554,116 @@ function computeRateSummaries(otaRates) {
     }
 
     return { bestPrice, officialPrice };
+}
+
+/**
+ * Computes rate-parity comparison fields (`cheapestProvider`, `isUndercut`, `undercutAmount`,
+ * `undercutPercent`) strictly from `dateChecked && priceChecked` rows on the same tax basis
+ * (`with_tax` vs `before_tax`). Undercut fields are `null` if `officialPrice` is missing.
+ *
+ * @param {Array<Record<string, any>>} otaRates
+ * @param {{ officialPrice?: number | null, nights?: number }} [options]
+ * @returns {{ cheapestProvider: string | null, isUndercut: boolean | null, undercutAmount: number | null, undercutPercent: number | null }}
+ */
+export function computeParityMetrics(otaRates, options = {}) {
+    const list = Array.isArray(otaRates) ? otaRates : [];
+    const nights = Number.isInteger(options.nights) && options.nights >= 1 ? options.nights : 1;
+    const round2 = (n) => Math.round(n * 100) / 100;
+
+    const getRowBasis = (rate) => {
+        if (typeof rate?.totalStayWithTax === 'number' && Number.isFinite(rate.totalStayWithTax)) {
+            return 'with_tax';
+        }
+        if (typeof rate?.totalStayBeforeTax === 'number' && Number.isFinite(rate.totalStayBeforeTax)) {
+            return 'before_tax';
+        }
+        return null;
+    };
+
+    const getNightlyValueOnBasis = (rate, basis) => {
+        if (basis === 'with_tax') {
+            if (typeof rate?.totalStayWithTax !== 'number' || !Number.isFinite(rate.totalStayWithTax)) {
+                return null;
+            }
+            if (typeof rate.pricePerNight === 'number' && Number.isFinite(rate.pricePerNight)) {
+                return rate.pricePerNight;
+            }
+            return nights === 1 ? rate.totalStayWithTax : round2(rate.totalStayWithTax / nights);
+        }
+        if (basis === 'before_tax') {
+            if (typeof rate?.totalStayBeforeTax !== 'number' || !Number.isFinite(rate.totalStayBeforeTax)) {
+                return null;
+            }
+            return nights === 1 ? rate.totalStayBeforeTax : round2(rate.totalStayBeforeTax / nights);
+        }
+        return null;
+    };
+
+    const hasOfficialPrice = typeof options.officialPrice === 'number' && Number.isFinite(options.officialPrice) && options.officialPrice > 0;
+
+    // Identify the official row matching officialPrice to determine its tax basis cleanly.
+    let officialBasis = null;
+    let officialComparePrice = hasOfficialPrice ? options.officialPrice : null;
+    if (hasOfficialPrice) {
+        const officialRows = list
+            .filter((r) => r && r.isOfficial && r.dateChecked === true)
+            .sort((a, b) => (a.pricePerNight ?? a.totalStayWithTax ?? Infinity) - (b.pricePerNight ?? b.totalStayWithTax ?? Infinity));
+        const officialRow = officialRows[0] ?? null;
+        if (officialRow) {
+            officialBasis = getRowBasis(officialRow);
+            if (officialBasis === 'before_tax') {
+                officialComparePrice = getNightlyValueOnBasis(officialRow, 'before_tax');
+            } else if (officialBasis === 'with_tax') {
+                officialComparePrice = getNightlyValueOnBasis(officialRow, 'with_tax') ?? options.officialPrice;
+            }
+        } else {
+            officialBasis = 'with_tax';
+        }
+    }
+
+    const bothChecked = list.filter((r) => r && r.dateChecked === true && r.priceChecked === true);
+    const activeBasis = officialBasis ?? (bothChecked.some((r) => getRowBasis(r) === 'with_tax') ? 'with_tax' : 'before_tax');
+
+    let cheapestProvider = null;
+    let cheapestVal = null;
+    for (const rate of bothChecked) {
+        const val = getNightlyValueOnBasis(rate, activeBasis);
+        if (val === null) {
+            continue;
+        }
+        if (cheapestVal === null || val < cheapestVal) {
+            cheapestVal = val;
+            cheapestProvider = rate.provider ?? null;
+        }
+    }
+
+    if (!hasOfficialPrice || officialComparePrice === null || officialComparePrice <= 0 || cheapestVal === null) {
+        return {
+            cheapestProvider,
+            isUndercut: null,
+            undercutAmount: null,
+            undercutPercent: null,
+        };
+    }
+
+    const rawDiff = officialComparePrice - cheapestVal;
+    if (rawDiff > 0) {
+        const undercutAmount = round2(rawDiff);
+        const undercutPercent = round2((rawDiff / officialComparePrice) * 100);
+        return {
+            cheapestProvider,
+            isUndercut: true,
+            undercutAmount,
+            undercutPercent,
+        };
+    }
+
+    return {
+        cheapestProvider,
+        isUndercut: false,
+        undercutAmount: 0,
+        undercutPercent: 0,
+    };
 }
 
 /**
@@ -2749,6 +2861,10 @@ export function mergeExtractionResults({
             lowCoverage: false,
             bestPrice: null,
             officialPrice: null,
+            cheapestProvider: null,
+            isUndercut: null,
+            undercutAmount: null,
+            undercutPercent: null,
             rejectedCount: mergedRates.length + domDropped.length,
             droppedRates: combinedDropped,
             mismatchDetails,
@@ -2758,6 +2874,7 @@ export function mergeExtractionResults({
     const verifiedRates = rowFilter.verifiedRates;
     const dateCheckedCount = verifiedRates.filter((r) => r.dateChecked === true).length;
     const { bestPrice, officialPrice } = computeRateSummaries(verifiedRates);
+    const parity = computeParityMetrics(verifiedRates, { officialPrice, nights: stayNights });
     return {
         valid: true,
         reason: null,
@@ -2771,6 +2888,7 @@ export function mergeExtractionResults({
         lowCoverage: dateCheckedCount < 3,
         bestPrice,
         officialPrice,
+        ...parity,
         droppedRates: combinedDropped,
         rejectedCount: combinedDropped.length,
     };

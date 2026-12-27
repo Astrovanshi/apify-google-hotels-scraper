@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+    PRICE_HISTORY_STORE_NAME,
     buildFailureArtifactKeys,
     buildInitialRequests,
+    buildPriceHistoryKey,
     buildProxyConfigurationOptions,
     buildResidentialRetryRequest,
     computeChargeDecision,
+    computePriceHistoryFields,
     createRunInfoTracker,
     prepareDatasetItems,
     shouldFallbackToResidential,
@@ -708,6 +711,286 @@ test('runActor wires datacenter->residential fallback, zero-charge on block/unve
     assert.equal(runInfo8.status, 'SUCCEEDED');
     assert.equal(runInfo8.droppedProviderLogs.length, 1);
     assert.equal(runInfo8.droppedProviderLogs[0].droppedRates[0].provider, 'Evendo');
+});
+
+test('price history helpers and named KVS storage work across runs under LIMITED_PERMISSIONS', async () => {
+    const k1 = buildPriceHistoryKey({
+        entityId: 'ChYI_hilton_jfk_123',
+        hotelName: 'Hilton Garden Inn Queens/JFK Airport',
+        checkInDate: '2027-01-25',
+        checkOutDate: '2027-01-26',
+        adults: 2,
+        currency: 'usd',
+    });
+    const k2 = buildPriceHistoryKey({
+        entityId: 'ChYI_hilton_jfk_123',
+        hotelName: 'Hilton Garden Inn Queens/JFK Airport',
+        checkInDate: '2027-01-25',
+        checkOutDate: '2027-01-26',
+        adults: 2,
+        currency: 'USD',
+    });
+    assert.equal(k1.primaryKey, k2.primaryKey);
+    assert.match(k1.primaryKey, /^[a-zA-Z0-9._-]+$/);
+    assert.ok(k1.primaryKey.length <= 256);
+    assert.ok(k1.fallbackNameKey && /^[a-zA-Z0-9._-]+$/.test(k1.fallbackNameKey));
+
+    assert.deepEqual(computePriceHistoryFields(143, null, 'USD'), {
+        previousBestPrice: null,
+        priceChange: null,
+        priceChangePercent: null,
+        previousCheckedAt: null,
+    });
+    assert.deepEqual(
+        computePriceHistoryFields(143, { bestPrice: 152, currency: 'USD', checkedAt: '2026-12-26T10:00:00.000Z' }, 'USD'),
+        {
+            previousBestPrice: 152,
+            priceChange: -9,
+            priceChangePercent: -5.92,
+            previousCheckedAt: '2026-12-26T10:00:00.000Z',
+        },
+    );
+    // Currency mismatch does not compare apples to oranges
+    assert.equal(
+        computePriceHistoryFields(130, { bestPrice: 152, currency: 'USD', checkedAt: '2026-12-26T10:00:00.000Z' }, 'EUR').previousBestPrice,
+        null,
+    );
+
+    // Simulated Apify LIMITED_PERMISSIONS environment:
+    // - Only the named store created by this Actor (PRICE_HISTORY_STORE_NAME) is accessible across runs.
+    // - Arbitrary pre-existing stores or account-level list() calls throw 403 insufficient-permissions.
+    // - KVS keys must strictly match Apify's allowed character set.
+    const cloudNamedStores = new Map();
+    const actorOwnedStores = new Set();
+    const preExistingOtherStore = 'pre-existing-full-perm-store';
+    cloudNamedStores.set(preExistingOtherStore, new Map());
+
+    const makeLimitedActor = (rawInput, onPush) => {
+        const defaultKvs = new Map();
+        const charges = [];
+        return {
+            getState: () => ({ defaultKvs, charges }),
+            actor: {
+                init: async () => {},
+                getInput: async () => rawInput,
+                apifyClient: {
+                    keyValueStores: () => ({
+                        list: async () => {
+                            throw new Error('403 insufficient-permissions: list stores forbidden under LIMITED_PERMISSIONS');
+                        },
+                    }),
+                },
+                openKeyValueStore: async (storeName) => {
+                    if (!storeName) {
+                        return {
+                            getValue: async (k) => defaultKvs.get(k) ?? null,
+                            setValue: async (k, v) => defaultKvs.set(k, v),
+                        };
+                    }
+                    if (cloudNamedStores.has(storeName) && !actorOwnedStores.has(storeName)) {
+                        throw new Error(`403 insufficient-permissions for pre-existing store "${storeName}"`);
+                    }
+                    if (!cloudNamedStores.has(storeName)) {
+                        cloudNamedStores.set(storeName, new Map());
+                        actorOwnedStores.add(storeName);
+                    }
+                    const backing = cloudNamedStores.get(storeName);
+                    return {
+                        getValue: async (k) => {
+                            if (!/^[a-zA-Z0-9!-_.'()]+$/.test(k) || k.length > 256) {
+                                throw new Error(`400 Invalid KVS key "${k}"`);
+                            }
+                            return backing.get(k) ?? null;
+                        },
+                        setValue: async (k, v) => {
+                            if (!/^[a-zA-Z0-9!-_.'()]+$/.test(k) || k.length > 256) {
+                                throw new Error(`400 Invalid KVS key "${k}"`);
+                            }
+                            backing.set(k, v);
+                        },
+                    };
+                },
+                createProxyConfiguration: async (opts) => ({ opts }),
+                openDataset: async () => ({
+                    pushData: async (items) => onPush(items),
+                }),
+                charge: async (payload) => {
+                    charges.push(payload);
+                    return { eventChargeLimitReached: false };
+                },
+                setValue: async (k, v) => defaultKvs.set(k, v),
+                exit: async () => {},
+                fail: async () => {},
+            },
+        };
+    };
+
+    const makeCrawler = (snapFactory) => class {
+        constructor(opts) {
+            this.opts = opts;
+        }
+
+        async run(reqs) {
+            for (const req of reqs) {
+                const snap = snapFactory();
+                const page = {
+                    on: () => {},
+                    off: () => {},
+                    url: () => req.url,
+                    content: async () => '<html><body>Hotel</body></html>',
+                    screenshot: async () => Buffer.from('png'),
+                    locator: () => ({
+                        count: async () => 2,
+                        first: () => ({ count: async () => 0, waitFor: async () => {} }),
+                    }),
+                    evaluate: async (fn, arg) => {
+                        if (arg === undefined) {
+                            return 'Hilton Garden Inn Queens/JFK Airport';
+                        }
+                        return snap;
+                    },
+                };
+                await this.opts.requestHandler({
+                    page,
+                    request: req,
+                    response: { status: 200 },
+                    log: { info: () => {}, warning: () => {} },
+                });
+            }
+        }
+    };
+
+    const runInput = {
+        entities: ['Hilton Garden Inn Queens/JFK Airport'],
+        checkInDate: '2027-01-25',
+        checkOutDate: '2027-01-26',
+        adults: 2,
+        currency: 'USD',
+    };
+
+    // Run 1 under LIMITED_PERMISSIONS: bestPrice=152, officialPrice=168 -> previousBestPrice=null
+    const run1Items = [];
+    const env1 = makeLimitedActor(runInput, (items) => run1Items.push(...items));
+    await runActor({
+        Actor: env1.actor,
+        PlaywrightCrawler: makeCrawler(() => ({
+            hotelName: 'Hilton Garden Inn Queens/JFK Airport',
+            entityId: 'ChYI_hilton_jfk_123',
+            pageContext: { displayedCheckIn: 'Mon, Jan 25', displayedCheckOut: 'Tue, Jan 26', displayedAdults: '2' },
+            otaRates: [
+                {
+                    provider: 'Super.com',
+                    labelTexts: ['Total per night', 'Stay total with taxes + fees'],
+                    priceTexts: ['$152', '$152'],
+                    otaUrl: '/travel/lodging/clk?pcurl=https%3A%2F%2Fwww.super.com%2Ftravel%2Ftransition%2F%3Fdisplay_currency%3DUSD%26display_all_inclusive_price%3D152.00%26checkin_at%3D2027-01-25%26checkout_at%3D2027-01-26',
+                },
+                {
+                    provider: 'Hilton Garden Inn Queens/JFK Airport',
+                    isOfficial: true,
+                    labelTexts: ['Total per night', 'Stay total with taxes + fees'],
+                    priceTexts: ['$168', '$168'],
+                    otaUrl: '/travel/lodging/clk?pcurl=https%3A%2F%2Flinkcenterus.derbysoftca.com%2Fbooking.htm%3FcheckInDate%3D2027-01-25%26checkOutDate%3D2027-01-26%26currency%3DUSD%26price%3D168.00',
+                },
+            ],
+        })),
+    });
+
+    assert.equal(run1Items.length, 1);
+    assert.equal(run1Items[0].bestPrice, 152);
+    assert.equal(run1Items[0].previousBestPrice, null);
+    assert.equal(run1Items[0].priceChange, null);
+    assert.equal(run1Items[0].priceChangePercent, null);
+    assert.equal(run1Items[0].previousCheckedAt, null);
+    assert.equal(run1Items[0].cheapestProvider, 'Super.com');
+    assert.equal(run1Items[0].isUndercut, true);
+    assert.equal(run1Items[0].undercutAmount, 16);
+    assert.ok(actorOwnedStores.has(PRICE_HISTORY_STORE_NAME));
+    const storedMap = cloudNamedStores.get(PRICE_HISTORY_STORE_NAME);
+    assert.equal(storedMap.size, 1);
+
+    // Run 2 under LIMITED_PERMISSIONS (same Actor retains access to its created named store):
+    // bestPrice drops 152 -> 143 while officialPrice stays 168.
+    const run2Items = [];
+    const env2 = makeLimitedActor(runInput, (items) => run2Items.push(...items));
+    await runActor({
+        Actor: env2.actor,
+        PlaywrightCrawler: makeCrawler(() => ({
+            hotelName: 'Hilton Garden Inn Queens/JFK Airport',
+            entityId: 'ChYI_hilton_jfk_123',
+            pageContext: { displayedCheckIn: 'Mon, Jan 25', displayedCheckOut: 'Tue, Jan 26', displayedAdults: '2' },
+            otaRates: [
+                {
+                    provider: 'Super.com',
+                    labelTexts: ['Total per night', 'Stay total with taxes + fees'],
+                    priceTexts: ['$143', '$143'],
+                    otaUrl: '/travel/lodging/clk?pcurl=https%3A%2F%2Fwww.super.com%2Ftravel%2Ftransition%2F%3Fdisplay_currency%3DUSD%26display_all_inclusive_price%3D143.00%26checkin_at%3D2027-01-25%26checkout_at%3D2027-01-26',
+                },
+                {
+                    provider: 'Hilton Garden Inn Queens/JFK Airport',
+                    isOfficial: true,
+                    labelTexts: ['Total per night', 'Stay total with taxes + fees'],
+                    priceTexts: ['$168', '$168'],
+                    otaUrl: '/travel/lodging/clk?pcurl=https%3A%2F%2Flinkcenterus.derbysoftca.com%2Fbooking.htm%3FcheckInDate%3D2027-01-25%26checkOutDate%3D2027-01-26%26currency%3DUSD%26price%3D168.00',
+                },
+            ],
+        })),
+    });
+
+    assert.equal(run2Items.length, 1);
+    assert.equal(run2Items[0].bestPrice, 143);
+    assert.equal(run2Items[0].previousBestPrice, 152);
+    assert.equal(run2Items[0].priceChange, -9);
+    assert.equal(run2Items[0].priceChangePercent, -5.92);
+    assert.equal(run2Items[0].previousCheckedAt, run1Items[0].scrapedAt);
+    assert.equal(run2Items[0].cheapestProvider, 'Super.com');
+    assert.equal(run2Items[0].isUndercut, true);
+    assert.equal(run2Items[0].undercutAmount, 25);
+    assert.equal(run2Items[0].undercutPercent, 14.88);
+    assert.equal(storedMap.get(k1.primaryKey).bestPrice, 143);
+
+    // Run 3: failed/unverified run must NOT push, charge, or overwrite stored price history (143)
+    const run3Items = [];
+    const env3 = makeLimitedActor(runInput, (items) => run3Items.push(...items));
+    await runActor({
+        Actor: env3.actor,
+        PlaywrightCrawler: makeCrawler(() => ({
+            hotelName: 'Hilton Garden Inn Queens/JFK Airport',
+            entityId: 'ChYI_hilton_jfk_123',
+            pageContext: { displayedCheckIn: 'Tue, Mar 2', displayedCheckOut: 'Wed, Mar 3', displayedAdults: '2' },
+            otaRates: [],
+        })),
+    });
+    assert.equal(run3Items.length, 0);
+    assert.equal(env3.getState().charges.length, 0);
+    assert.equal(storedMap.get(k1.primaryKey).bestPrice, 143);
+
+    // Run 4: if openKeyValueStore throws 403 insufficient-permissions (e.g. legacy full-perm store collision),
+    // the scrape still succeeds cleanly with null history fields instead of crashing.
+    const run4Items = [];
+    const env4 = makeLimitedActor(runInput, (items) => run4Items.push(...items));
+    env4.actor.openKeyValueStore = async () => {
+        throw new Error('403 insufficient-permissions');
+    };
+    await runActor({
+        Actor: env4.actor,
+        PlaywrightCrawler: makeCrawler(() => ({
+            hotelName: 'Hilton Garden Inn Queens/JFK Airport',
+            entityId: 'ChYI_hilton_jfk_123',
+            pageContext: { displayedCheckIn: 'Mon, Jan 25', displayedCheckOut: 'Tue, Jan 26', displayedAdults: '2' },
+            otaRates: [
+                {
+                    provider: 'Super.com',
+                    labelTexts: ['Total per night', 'Stay total with taxes + fees'],
+                    priceTexts: ['$143', '$143'],
+                    otaUrl: '/travel/lodging/clk?pcurl=https%3A%2F%2Fwww.super.com%2Ftravel%2Ftransition%2F%3Fdisplay_currency%3DUSD%26display_all_inclusive_price%3D143.00%26checkin_at%3D2027-01-25%26checkout_at%3D2027-01-26',
+                },
+            ],
+        })),
+    });
+    assert.equal(run4Items.length, 1);
+    assert.equal(run4Items[0].bestPrice, 143);
+    assert.equal(run4Items[0].previousBestPrice, null);
+    assert.equal(run4Items[0].isUndercut, null);
 });
 
 function MockPlaywrightCrawlerWithLog(harness, loggedWarnings) {
